@@ -103,6 +103,9 @@ func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMess
 }
 
 func (bot *CQBot) groupMessageEvent(c *client.QQClient, m *message.GroupMessage) {
+	// The server stops pushing a group after about 30 messages that were not
+	// reported read, so report each one as it arrives.
+	go c.MarkGroupMessageReaded(m.GroupCode, int64(m.Id))
 	bot.checkMedia(m.Elements, m.GroupCode)
 	for _, elem := range m.Elements {
 		if file, ok := elem.(*message.GroupFileElement); ok {
