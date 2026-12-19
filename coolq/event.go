@@ -8,12 +8,10 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Ovler-Young/MiraiGo/binary"
 	"github.com/Ovler-Young/MiraiGo/client"
 	"github.com/Ovler-Young/MiraiGo/message"
-	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/Ovler-Young/go-cqhttp/db"
@@ -654,29 +652,15 @@ func (bot *CQBot) groupDecrease(groupCode, userUin int64, operator *client.Group
 	})
 }
 
-// legacyGroupImageURL marks the URL MiraiGo builds from the MD5 alone when a
-// group image arrives without a real URL. QQ no longer serves these URLs.
-const legacyGroupImageURL = "/gchatpic_new/0/0-0-"
-
-// groupImageURLWait bounds how long one message waits for QQ to return real
-// image URLs, so a slow answer does not hold back the messages behind it.
-const groupImageURLWait = 3 * time.Second
-
 func (bot *CQBot) checkMedia(e []message.IMessageElement, sourceID int64) {
-	var urlDeadline time.Time
 	for _, elem := range e {
 		switch i := elem.(type) {
 		case *message.GroupImageElement:
-			if !i.Flash && sourceID != 0 && i.FileId != 0 && strings.Contains(i.Url, legacyGroupImageURL) {
-				if urlDeadline.IsZero() {
-					urlDeadline = time.Now().Add(groupImageURLWait)
-				}
-				u, err := bot.groupImageDownloadURL(i.FileId, sourceID, i.Md5, time.Until(urlDeadline))
-				if err != nil {
-					log.Warnf("获取群 %v 图片 %X 的下载地址失败: %v", sourceID, i.Md5, err)
-				} else {
-					log.Infof("已获取群 %v 图片 %X 的下载地址: %v", sourceID, i.Md5, u)
-					i.Url = u
+			if hasNoPath(i.Url) {
+				// A quoted image arrives with only an rkey suffix after the host
+				// and cannot be downloaded; keep the URL already cached for it.
+				if cached := cachedImageURL(i.Md5); cached != "" {
+					i.Url = cached
 				}
 			}
 			if i.Flash && sourceID != 0 {
@@ -747,30 +731,25 @@ func (bot *CQBot) checkMedia(e []message.IMessageElement, sourceID int64) {
 	}
 }
 
-// groupImageDownloadURL asks QQ for the download URL of a group image and
-// gives up after wait; the request itself may keep running in the background.
-func (bot *CQBot) groupImageDownloadURL(fileID, groupCode int64, md5 []byte, wait time.Duration) (string, error) {
-	type result struct {
-		url string
-		err error
+// hasNoPath reports whether raw is a URL without a path after its host.
+func hasNoPath(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Path == "" || u.Path == "/")
+}
+
+// cachedImageURL returns the URL stored in the image cache for md5, or "".
+func cachedImageURL(md5 []byte) string {
+	b := cache.Image.Get(md5)
+	if len(b) < 20 {
+		return ""
 	}
-	ch := make(chan result, 1)
-	go func() {
-		u, err := bot.Client.GetGroupImageDownloadUrl(fileID, groupCode, md5)
-		ch <- result{u, err}
-	}()
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			return "", r.err
-		}
-		if p, err := url.Parse(r.url); err != nil || p.Host == "" {
-			return "", errors.Errorf("unusable URL %q", r.url)
-		}
-		return r.url, nil
-	case <-timer.C:
-		return "", errors.New("no answer from QQ in time")
+	r := binary.NewReader(b)
+	r.ReadBytes(16)
+	r.ReadInt32()
+	r.ReadString()
+	u := r.ReadString()
+	if hasNoPath(u) {
+		return ""
 	}
+	return u
 }
