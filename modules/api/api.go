@@ -235,6 +235,8 @@ func (c *Caller) call(action string, spec *onebot.Spec, p Getter) global.MSG {
 	case "get_online_clients":
 		p0 := p.Get("no_cache").Bool()
 		return c.bot.CQGetOnlineClients(p0)
+	case "get_rkey":
+		return c.bot.CQGetRKey()
 	case "get_status":
 		return c.bot.CQGetStatus(spec)
 	case "get_supported_actions":

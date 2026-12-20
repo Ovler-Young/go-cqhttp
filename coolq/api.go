@@ -2017,6 +2017,27 @@ func (bot *CQBot) CQCheckURLSafely(url string) global.MSG {
 	})
 }
 
+// CQGetRKey 扩展API-获取 NT 图片下载链接所需的 rkey 列表
+//
+// @route(get_rkey)
+func (bot *CQBot) CQGetRKey() global.MSG {
+	keys, err := bot.Client.GetNTRKeys()
+	if err != nil {
+		log.Warnf("获取 rkey 时出现错误: %v", err)
+		return Failed(100, "GET_RKEY_ERROR", err.Error())
+	}
+	list := make([]global.MSG, 0, len(keys))
+	for _, k := range keys {
+		list = append(list, global.MSG{
+			"type":        k.Type,
+			"rkey":        k.RKey,
+			"create_time": k.CreateTime,
+			"ttl":         k.TTL,
+		})
+	}
+	return OK(list)
+}
+
 // CQGetVersionInfo 获取版本信息
 //
 // https://git.io/JtwUs
