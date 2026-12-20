@@ -104,6 +104,14 @@ func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMess
 }
 
 func (bot *CQBot) groupMessageEvent(c *client.QQClient, m *message.GroupMessage) {
+	if m == nil || !bot.seqGaps.pushed(m) {
+		return
+	}
+	bot.handleGroupMessage(c, m)
+}
+
+// handleGroupMessage handles a group message, pushed or fetched to fill a gap.
+func (bot *CQBot) handleGroupMessage(c *client.QQClient, m *message.GroupMessage) {
 	// The server stops pushing a group after about 30 messages that were not
 	// reported read, so report each one as it arrives.
 	go c.MarkGroupMessageReaded(m.GroupCode, int64(m.Id))

@@ -40,6 +40,7 @@ type CQBot struct {
 	friendReqCache   syncx.Map[string, *client.NewFriendRequest]
 	tempSessionCache syncx.Map[int64, *client.TempSessionInfo]
 	nextTokenCache   *utils.Cache[*guildMemberPageToken]
+	seqGaps          *seqGapFiller
 }
 
 // Event 事件
@@ -75,6 +76,7 @@ func NewQQBot(cli *client.QQClient) *CQBot {
 		Client:         cli,
 		nextTokenCache: utils.NewCache[*guildMemberPageToken](time.Second * 10),
 	}
+	bot.seqGaps = newSeqGapFiller(bot)
 	bot.Client.PrivateMessageEvent.Subscribe(bot.privateMessageEvent)
 	bot.Client.GroupMessageEvent.Subscribe(bot.groupMessageEvent)
 	if base.ReportSelfMessage {
@@ -107,6 +109,11 @@ func NewQQBot(cli *client.QQClient) *CQBot {
 	bot.Client.UserWantJoinGroupEvent.Subscribe(bot.groupJoinReqEvent)
 	bot.Client.OtherClientStatusChangedEvent.Subscribe(bot.otherClientStatusChangedEvent)
 	bot.Client.GroupDigestEvent.Subscribe(bot.groupEssenceMsg)
+	groups := make([]int64, 0, len(cli.GroupList))
+	for _, g := range cli.GroupList {
+		groups = append(groups, g.Code)
+	}
+	go bot.seqGaps.sweep(groups)
 	go func() {
 		if base.HeartbeatInterval == 0 {
 			log.Warn("警告: 心跳功能已关闭，若非预期，请检查配置文件。")
