@@ -1,0 +1,220 @@
+package coolq
+
+import (
+	"errors"
+	"reflect"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Ovler-Young/MiraiGo/client/pb/msg"
+	"github.com/Ovler-Young/MiraiGo/message"
+	"github.com/RomiChan/protobuf/proto"
+	"golang.org/x/time/rate"
+)
+
+type seqKey struct{ group, seq int64 }
+
+// fakeQQ stands in for the server history, the latest seq of each group, the
+// store and the receive path.
+type fakeQQ struct {
+	mu        sync.Mutex
+	history   map[seqKey]*message.GroupMessage
+	latest    map[int64]int64
+	store     map[seqKey]bool
+	fail      bool
+	requests  [][3]int64 // group, begin, end
+	delivered []int64
+}
+
+func newFakeQQ() *fakeQQ {
+	return &fakeQQ{history: map[seqKey]*message.GroupMessage{}, latest: map[int64]int64{}, store: map[seqKey]bool{}}
+}
+
+func groupMsg(group, seq int64) *message.GroupMessage {
+	return &message.GroupMessage{Id: int32(seq), GroupCode: group, Sender: &message.Sender{Uin: 10}}
+}
+
+// fragmentedMsg is a long message rebuilt from pkgNum fragments; it carries
+// the seq of its first fragment.
+func fragmentedMsg(group, seq int64, pkgNum int32) *message.GroupMessage {
+	m := groupMsg(group, seq)
+	m.OriginalObject = &msg.Message{Content: &msg.ContentHead{PkgNum: proto.Some(pkgNum)}}
+	return m
+}
+
+func (q *fakeQQ) onServer(ms ...*message.GroupMessage) {
+	for _, m := range ms {
+		q.history[seqKey{m.GroupCode, int64(m.Id)}] = m
+	}
+}
+
+func (q *fakeQQ) filler() *seqGapFiller {
+	return &seqGapFiller{
+		groups:  map[int64]*groupSeqState{},
+		wait:    50 * time.Millisecond,
+		limiter: rate.NewLimiter(rate.Inf, 1),
+		stored: func(group, seq int64) bool {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			return q.store[seqKey{group, seq}]
+		},
+		fetch: func(group, begin, end int64) ([]*message.GroupMessage, error) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			q.requests = append(q.requests, [3]int64{group, begin, end})
+			if q.fail {
+				return nil, errors.New("packet timed out")
+			}
+			var ms []*message.GroupMessage
+			for s := begin; s <= end; s++ {
+				if m := q.history[seqKey{group, s}]; m != nil {
+					ms = append(ms, m)
+				}
+			}
+			return ms, nil
+		},
+		lastSeq: func(group int64) (int64, error) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			return q.latest[group], nil
+		},
+		deliver: q.deliver,
+	}
+}
+
+func (q *fakeQQ) deliver(m *message.GroupMessage) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.store[seqKey{m.GroupCode, int64(m.Id)}] = true
+	q.delivered = append(q.delivered, int64(m.Id))
+	return true
+}
+
+// push does what groupMessageEvent does with a pushed message.
+func (q *fakeQQ) push(f *seqGapFiller, m *message.GroupMessage) {
+	if f.pushed(m) {
+		q.deliver(m)
+	}
+}
+
+func checkSeqs(t *testing.T, what string, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func TestSeqGapFillsExactlyTheMissingSeqs(t *testing.T) {
+	q := newFakeQQ()
+	for s := int64(1); s <= 10; s++ {
+		q.onServer(groupMsg(1, s))
+	}
+	f := q.filler()
+	q.push(f, groupMsg(1, 3))
+	q.push(f, groupMsg(1, 7))
+	q.push(f, groupMsg(1, 8))
+	f.running.Wait()
+
+	checkSeqs(t, "requests", q.requests, [][3]int64{{1, 4, 6}})
+	checkSeqs(t, "delivered", q.delivered, []int64{3, 7, 8, 4, 5, 6})
+}
+
+func TestSeqGapLatePushIsNotDuplicated(t *testing.T) {
+	q := newFakeQQ()
+	for s := int64(1); s <= 10; s++ {
+		q.onServer(groupMsg(1, s))
+	}
+	f := q.filler()
+	q.push(f, groupMsg(1, 3))
+	q.push(f, groupMsg(1, 6))
+	q.push(f, groupMsg(1, 4)) // arrives out of order while the fill waits
+	q.push(f, groupMsg(1, 6)) // the same push twice
+	f.running.Wait()
+	q.push(f, groupMsg(1, 5)) // arrives after the fill delivered it
+
+	checkSeqs(t, "requests", q.requests, [][3]int64{{1, 4, 5}})
+	checkSeqs(t, "delivered", q.delivered, []int64{3, 6, 4, 5})
+}
+
+func TestSeqGapFragmentedMessage(t *testing.T) {
+	q := newFakeQQ()
+	q.onServer(groupMsg(1, 1), groupMsg(1, 2), fragmentedMsg(1, 3, 3), groupMsg(1, 6), groupMsg(1, 7))
+	f := q.filler()
+
+	// A long message in seqs 3-5 followed by seq 6 is no gap.
+	q.push(f, groupMsg(1, 2))
+	q.push(f, fragmentedMsg(1, 3, 3))
+	q.push(f, groupMsg(1, 6))
+	f.running.Wait()
+	checkSeqs(t, "requests", q.requests, [][3]int64(nil))
+
+	// The history returns the long message for a gap that holds its first
+	// fragment; it was pushed late, during the wait, and is not sent again.
+	q = newFakeQQ()
+	q.onServer(groupMsg(1, 1), groupMsg(1, 2), fragmentedMsg(1, 3, 3), groupMsg(1, 6))
+	f = q.filler()
+	q.push(f, groupMsg(1, 1))
+	q.push(f, groupMsg(1, 6))
+	q.push(f, fragmentedMsg(1, 3, 3))
+	f.running.Wait()
+	checkSeqs(t, "requests", q.requests, [][3]int64{{1, 2, 5}})
+	checkSeqs(t, "delivered", q.delivered, []int64{1, 6, 3, 2})
+}
+
+func TestSeqGapAfterRestartUsesTheStore(t *testing.T) {
+	q := newFakeQQ()
+	for s := int64(1); s <= 10; s++ {
+		q.onServer(groupMsg(1, s), groupMsg(2, s))
+	}
+	// The previous run received seqs 1-5 of group 1 and 1-4 of group 2.
+	for s := int64(1); s <= 5; s++ {
+		q.store[seqKey{1, s}] = true
+		q.store[seqKey{2, s}] = s <= 4
+	}
+	q.latest[1] = 9
+	q.latest[2] = 7 // group 2 stays quiet after the restart
+	q.latest[3] = 5 // group 3 has nothing stored: no fill
+	f := q.filler()
+	q.push(f, groupMsg(1, 9))
+	f.sweep([]int64{1, 2, 3})
+	f.running.Wait()
+
+	sort.Slice(q.requests, func(i, j int) bool { return q.requests[i][0] < q.requests[j][0] })
+	checkSeqs(t, "requests", q.requests, [][3]int64{{1, 6, 8}, {2, 5, 7}})
+	checkSeqs(t, "delivered", len(q.delivered), 7)
+	for _, k := range []seqKey{{1, 6}, {1, 7}, {1, 8}, {1, 9}, {2, 5}, {2, 6}, {2, 7}} {
+		if !q.store[k] {
+			t.Errorf("group %v seq %v not delivered", k.group, k.seq)
+		}
+	}
+}
+
+func TestSeqGapRequestCap(t *testing.T) {
+	q := newFakeQQ()
+	for s := int64(1); s <= 1000; s++ {
+		q.onServer(groupMsg(1, s))
+	}
+	q.store[seqKey{1, 1}] = true
+	f := q.filler()
+	q.push(f, groupMsg(1, 1000)) // gap 2-999 after a restart
+	f.running.Wait()
+
+	if len(q.requests) != seqGapMaxRequests {
+		t.Fatalf("%d requests, want %d", len(q.requests), seqGapMaxRequests)
+	}
+	checkSeqs(t, "first request", q.requests[0], [3]int64{1, 800, 819})
+	checkSeqs(t, "last request", q.requests[9], [3]int64{1, 980, 999})
+	checkSeqs(t, "delivered", len(q.delivered), 201)
+
+	// Failed requests count against the cap too.
+	q = newFakeQQ()
+	q.fail = true
+	f = q.filler()
+	q.push(f, groupMsg(1, 1))
+	q.push(f, groupMsg(1, 5))
+	f.running.Wait()
+	checkSeqs(t, "requests", len(q.requests), seqGapMaxRequests)
+	checkSeqs(t, "delivered", q.delivered, []int64{1, 5})
+}
