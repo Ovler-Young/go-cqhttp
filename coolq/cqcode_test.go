@@ -31,3 +31,23 @@ func TestMarketFaceToElements(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+func TestFriendImageToElementsSubType(t *testing.T) {
+	img := &message.FriendImageElement{
+		Md5:          []byte{0xab, 0xcd},
+		Url:          "https://example.invalid/a",
+		ImageBizType: message.CustomFaceImage,
+	}
+	got := toElements([]message.IMessageElement{img}, message.Source{SourceType: message.SourcePrivate})
+	want := []msg.Element{{
+		Type: "image",
+		Data: []msg.Pair{
+			{K: "file", V: "abcd.image"},
+			{K: "subType", V: "1"},
+			{K: "url", V: "https://example.invalid/a"},
+		},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
