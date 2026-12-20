@@ -59,6 +59,14 @@ func replyID(r *message.ReplyElement, source message.Source) int32 {
 	return db.ToGlobalID(id, seq)
 }
 
+// marketFaceURL is the public picture of a market face, keyed by its hex face id.
+func marketFaceURL(faceID string) string {
+	if len(faceID) < 2 {
+		return ""
+	}
+	return "https://gxh.vip.qq.com/club/item/parcel/item/" + faceID[:2] + "/" + faceID + "/raw300.gif"
+}
+
 // toElements 将消息元素数组转为MSG数组以用于消息上报
 //
 // nolint:govet
@@ -218,10 +226,15 @@ func toElements(e []message.IMessageElement, source message.Source) (r []msg.Ele
 				},
 			}
 		case *message.MarketFaceElement:
+			faceID := hex.EncodeToString(o.FaceId)
 			m = msg.Element{
-				Type: "text",
+				Type: "mface",
 				Data: pairs{
-					{K: "text", V: o.Name},
+					{K: "emoji_id", V: faceID},
+					{K: "emoji_package_id", V: strconv.FormatInt(int64(o.TabId), 10)},
+					{K: "sub_type", V: strconv.FormatInt(int64(o.SubType), 10)},
+					{K: "summary", V: o.Name},
+					{K: "url", V: marketFaceURL(faceID)},
 				},
 			}
 		case *message.ServiceElement:
