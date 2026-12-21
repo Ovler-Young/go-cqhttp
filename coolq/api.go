@@ -2038,6 +2038,23 @@ func (bot *CQBot) CQGetRKey() global.MSG {
 	return OK(list)
 }
 
+// CQGetQzoneFeeds 扩展API-获取 QQ 空间好友动态的一页, 原样返回空间接口的 JSON
+//
+// @route(get_qzone_feeds)
+func (bot *CQBot) CQGetQzoneFeeds(attachInfo string) global.MSG {
+	// 错误与日志中不得带出 cookie, p_skey, g_tk 或请求地址, 故只返回固定文案
+	body, err := bot.Client.GetQzoneFeeds(attachInfo)
+	if err != nil {
+		log.Warnf("获取 QQ 空间动态失败")
+		return Failed(100, "GET_QZONE_FEEDS_ERROR", "获取 QQ 空间动态失败")
+	}
+	if !json.Valid(body) {
+		log.Warnf("QQ 空间动态返回了非 JSON 内容")
+		return Failed(100, "GET_QZONE_FEEDS_ERROR", "QQ 空间动态返回了非 JSON 内容")
+	}
+	return OK(json.RawMessage(body))
+}
+
 // CQGetVersionInfo 获取版本信息
 //
 // https://git.io/JtwUs
