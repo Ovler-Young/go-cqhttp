@@ -664,9 +664,10 @@ func (bot *CQBot) checkMedia(e []message.IMessageElement, sourceID int64) {
 	for _, elem := range e {
 		switch i := elem.(type) {
 		case *message.GroupImageElement:
-			if hasNoPath(i.Url) {
-				// A quoted image arrives with only an rkey suffix after the host
-				// and cannot be downloaded; keep the URL already cached for it.
+			if hasNoPath(i.Url) || i.Url == fmt.Sprintf("https://gchat.qpic.cn/gchatpic_new/0/0-0-%X/0?term=2", i.Md5) {
+				// A quoted image arrives without its own download path (only an
+				// rkey suffix, or the md5 fallback URL built from it); keep the
+				// URL already cached for it.
 				if cached := cachedImageURL(i.Md5); cached != "" {
 					i.Url = cached
 				}
