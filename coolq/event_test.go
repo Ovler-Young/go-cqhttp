@@ -36,10 +36,14 @@ func TestCheckMediaKeepsCachedURLForQuotedImage(t *testing.T) {
 	bot := &CQBot{}
 	bot.checkMedia([]message.IMessageElement{&message.GroupImageElement{Md5: md5, Size: 1, Url: goodImageURL}}, 1)
 
-	quoted := &message.GroupImageElement{Md5: md5, Size: 1, Url: quotedImageURL}
-	bot.checkMedia([]message.IMessageElement{quoted}, 1)
-	if quoted.Url != goodImageURL {
-		t.Fatalf("quoted image URL = %q, want the cached %q", quoted.Url, goodImageURL)
+	// the parser turns the pathless URL into the md5 fallback URL
+	fallbackURL := "https://gchat.qpic.cn/gchatpic_new/0/0-0-0F4FC887ECFD027D52214911F7F2D77D/0?term=2"
+	for _, u := range []string{quotedImageURL, fallbackURL} {
+		quoted := &message.GroupImageElement{Md5: md5, Size: 1, Url: u}
+		bot.checkMedia([]message.IMessageElement{quoted}, 1)
+		if quoted.Url != goodImageURL {
+			t.Fatalf("quoted image URL = %q, want the cached %q", quoted.Url, goodImageURL)
+		}
 	}
 	if got := cachedImageURL(md5); got != goodImageURL {
 		t.Fatalf("cached URL = %q, want %q", got, goodImageURL)
