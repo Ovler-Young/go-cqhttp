@@ -156,6 +156,11 @@ func (c *Caller) call(action string, spec *onebot.Spec, p Getter) global.MSG {
 		return c.bot.CQGetForwardMessage(p0)
 	case "get_friend_list":
 		return c.bot.CQGetFriendList(spec)
+	case "get_group_album_upload":
+		p0 := p.Get("group_id").Int()
+		p1 := p.Get("album_id").String()
+		p2 := p.Get("batch_id").String()
+		return c.bot.CQGetGroupAlbumUpload(p0, p1, p2)
 	case "get_group_at_all_remain":
 		p0 := p.Get("group_id").Int()
 		return c.bot.CQGetAtAllRemain(p0)
