@@ -77,6 +77,7 @@ func NewQQBot(cli *client.QQClient) *CQBot {
 		nextTokenCache: utils.NewCache[*guildMemberPageToken](time.Second * 10),
 	}
 	bot.seqGaps = newSeqGapFiller(bot)
+	bot.seqGaps.resume() // before new messages can add gaps
 	bot.Client.PrivateMessageEvent.Subscribe(bot.privateMessageEvent)
 	bot.Client.GroupMessageEvent.Subscribe(bot.groupMessageEvent)
 	if base.ReportSelfMessage {
