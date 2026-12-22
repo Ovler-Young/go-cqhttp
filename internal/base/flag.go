@@ -42,6 +42,7 @@ var (
 	IsBelow110          bool                // 签名服务器版本是否低于1.1.0及以下
 	HTTPTimeout         int                 // download 超时时间
 	SignServerTimeout   int                 // 签名服务器超时时间
+	SkipGapFillGroups   []int64             // 不补发漏收消息的群
 
 	PostFormat        string                 // 上报格式 string or array
 	Proxy             string                 // 存储 proxy_rewrite,用于设置代理
@@ -93,6 +94,7 @@ func Init() {
 		SignServers = conf.Account.SignServers
 		IsBelow110 = conf.Account.IsBelow110
 		HTTPTimeout = conf.Message.HTTPTimeout
+		SkipGapFillGroups = conf.Message.SkipGapFillGroups
 		SignServerTimeout = int(conf.Account.SignServerTimeout)
 	}
 	{ // others

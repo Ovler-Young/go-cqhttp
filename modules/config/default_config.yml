@@ -98,6 +98,9 @@ message:
   convert-webp-image: false
   # download 超时时间(s)
   http-timeout: 15
+  # 不补发漏收消息的群号列表, 例如 [123456, 234567]
+  # 不会为这些群自动拉取历史消息, 实时收到的消息仍正常上报
+  skip-gap-fill-groups: []
 
 output:
   # 日志等级 trace,debug,info,warn,error

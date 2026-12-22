@@ -72,6 +72,8 @@ type Config struct {
 		SkipMimeScan        bool   `yaml:"skip-mime-scan"`
 		ConvertWebpImage    bool   `yaml:"convert-webp-image"`
 		HTTPTimeout         int    `yaml:"http-timeout"`
+
+		SkipGapFillGroups []int64 `yaml:"skip-gap-fill-groups"`
 	} `yaml:"message"`
 
 	Output struct {
