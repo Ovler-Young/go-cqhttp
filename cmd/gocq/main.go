@@ -105,6 +105,12 @@ func PrepareData() {
 	mkCacheDir(global.VoicePath, "语音")
 	mkCacheDir(global.VideoPath, "视频")
 	mkCacheDir(global.CachePath, "发送图片")
+	go func() {
+		for {
+			removeOldFiles(global.CachePath, cacheMaxAge)
+			time.Sleep(time.Hour)
+		}
+	}()
 	mkCacheDir(path.Join(global.ImagePath, "guild-images"), "频道图片缓存")
 	mkCacheDir(global.VersionsPath, "版本缓存")
 	cache.Init()
@@ -112,6 +118,31 @@ func PrepareData() {
 	db.Init()
 	if err := db.Open(); err != nil {
 		log.Fatalf("打开数据库失败: %v", err)
+	}
+}
+
+// cacheMaxAge is how long a file stays in global.CachePath after its last write.
+const cacheMaxAge = 3 * 24 * time.Hour
+
+// removeOldFiles deletes the regular files directly in dir that were last
+// written more than maxAge ago. Subfolders and symlinks are left alone.
+func removeOldFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		log.Warnf("读取缓存文件夹 %v 时出现错误: %v", dir, err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) <= maxAge {
+			continue
+		}
+		file := path.Join(dir, e.Name())
+		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+			log.Warnf("删除缓存文件 %v 时出现错误: %v", file, err)
+		}
 	}
 }
 
