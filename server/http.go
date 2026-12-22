@@ -10,11 +10,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +74,7 @@ type HTTPClient struct {
 	apiPort         int
 	timeout         int32
 	client          *http.Client
+	eventDir        string // events not answered yet, one file each
 	MaxRetries      uint64
 	RetriesInterval uint64
 }
@@ -345,8 +349,26 @@ func (c HTTPClient) Run() {
 	}
 	c.addr = address // clean path
 	c.client = client
-	log.Infof("HTTP POST上报器已启动: %v", rawAddress)
+	// Every post address gets every event, so each one has its own files.
+	sum := sha1.Sum([]byte(rawAddress))
+	c.eventDir = path.Join("data/events", hex.EncodeToString(sum[:8]))
+	_ = os.MkdirAll(c.eventDir, 0o755)
+	// Listed before new events can add files, oldest first.
+	leftover, err := os.ReadDir(c.eventDir)
+	if err != nil {
+		log.Warnf("事件文件夹 %v 不可用, 重启后将不会补发未送达的事件: %v", c.eventDir, err)
+	}
+	log.Infof("HTTP POST上报器已启动: %v, 上次运行未送达的事件: %d 个", rawAddress, len(leftover))
 	c.bot.OnEventPush(c.onBotPushEvent)
+	for _, entry := range leftover {
+		file := path.Join(c.eventDir, entry.Name())
+		body, err := os.ReadFile(file)
+		if err != nil || !gjson.ValidBytes(body) {
+			log.Warnf("跳过无法读取的事件文件 %v: %q %v", file, body, err)
+			continue
+		}
+		c.post(body, file)
+	}
 }
 
 func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
@@ -358,13 +380,36 @@ func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
 		}
 	}
 
+	if e.Raw.PostType == "meta_event" {
+		// Not worth keeping. Waiting here holds back the next heartbeat, so
+		// they do not pile up while the server is away.
+		c.post(e.JSONBytes(), "")
+		return
+	}
+	body := bytes.Clone(e.JSONBytes()) // the buffer is reused after return
+	file := path.Join(c.eventDir, fmt.Sprintf("%d-%08x.json", time.Now().UnixNano(), rand.Uint32()))
+	if err := os.WriteFile(file, body, 0o600); err != nil {
+		log.Warnf("保存事件 %s 失败, 重启后将不会补发: %v", body, err)
+	}
+	go c.post(body, file)
+}
+
+// post posts an event until it is answered or the retries are used up. Any
+// answer, whatever its status, counts as delivered and removes the file.
+func (c *HTTPClient) post(body []byte, file string) {
+	defer func() {
+		if pan := recover(); pan != nil {
+			log.Warnf("处理事件 %s 时出现错误: %v \n%s", body, pan, debug.Stack())
+		}
+	}()
+
 	header := make(http.Header)
 	header.Set("X-Self-ID", strconv.FormatInt(c.bot.Client.Uin, 10))
 	header.Set("User-Agent", "CQHttp/4.15.0")
 	header.Set("Content-Type", "application/json")
 	if c.secret != "" {
 		mac := hmac.New(sha1.New, []byte(c.secret))
-		_, _ = mac.Write(e.JSONBytes())
+		_, _ = mac.Write(body)
 		header.Set("X-Signature", "sha1="+hex.EncodeToString(mac.Sum(nil)))
 	}
 	if c.apiPort != 0 {
@@ -377,7 +422,7 @@ func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
 	for i := uint64(0); i <= c.MaxRetries; i++ {
 		// see https://stackoverflow.com/questions/31337891/net-http-http-contentlength-222-with-body-length-0
 		// we should create a new request for every single post trial
-		req, err = http.NewRequest(http.MethodPost, c.addr, bytes.NewReader(e.JSONBytes()))
+		req, err = http.NewRequest(http.MethodPost, c.addr, bytes.NewReader(body))
 		if err != nil {
 			log.Warnf("上报 Event 数据到 %v 时创建请求失败: %v", c.addr, err)
 			return
@@ -390,19 +435,22 @@ func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
 		if i < c.MaxRetries {
 			log.Warnf("上报 Event 数据到 %v 失败: %v 将进行第 %d 次重试", c.addr, err, i+1)
 		} else {
-			log.Warnf("上报 Event 数据 %s 到 %v 失败: %v 停止上报：已达重试上限", e.JSONBytes(), c.addr, err)
+			log.Warnf("上报 Event 数据 %s 到 %v 失败: %v 停止上报：已达重试上限", body, c.addr, err)
 			return
 		}
 		time.Sleep(time.Millisecond * time.Duration(c.RetriesInterval))
 	}
 	defer res.Body.Close()
+	if file != "" {
+		_ = os.Remove(file)
+	}
 
-	log.Debugf("上报Event数据 %s 到 %v", e.JSONBytes(), c.addr)
+	log.Debugf("上报Event数据 %s 到 %v", body, c.addr)
 	r, err := io.ReadAll(res.Body)
 	if err != nil {
 		return
 	}
 	if gjson.ValidBytes(r) {
-		c.bot.CQHandleQuickOperation(gjson.Parse(e.JSONString()), gjson.ParseBytes(r))
+		c.bot.CQHandleQuickOperation(gjson.ParseBytes(body), gjson.ParseBytes(r))
 	}
 }
