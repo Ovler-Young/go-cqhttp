@@ -2,6 +2,8 @@ package coolq
 
 import (
 	"errors"
+	"os"
+	"path"
 	"reflect"
 	"sort"
 	"sync"
@@ -23,13 +25,14 @@ type fakeQQ struct {
 	history   map[seqKey]*message.GroupMessage
 	latest    map[int64]int64
 	store     map[seqKey]bool
+	dir       string
 	fail      bool
 	requests  [][3]int64 // group, begin, end
 	delivered []int64
 }
 
-func newFakeQQ() *fakeQQ {
-	return &fakeQQ{history: map[seqKey]*message.GroupMessage{}, latest: map[int64]int64{}, store: map[seqKey]bool{}}
+func newFakeQQ(t *testing.T) *fakeQQ {
+	return &fakeQQ{history: map[seqKey]*message.GroupMessage{}, latest: map[int64]int64{}, store: map[seqKey]bool{}, dir: t.TempDir()}
 }
 
 func groupMsg(group, seq int64) *message.GroupMessage {
@@ -53,6 +56,7 @@ func (q *fakeQQ) onServer(ms ...*message.GroupMessage) {
 func (q *fakeQQ) filler() *seqGapFiller {
 	return &seqGapFiller{
 		groups:  map[int64]*groupSeqState{},
+		dir:     q.dir,
 		wait:    50 * time.Millisecond,
 		limiter: rate.NewLimiter(rate.Inf, 1),
 		stored: func(group, seq int64) bool {
@@ -99,6 +103,19 @@ func (q *fakeQQ) push(f *seqGapFiller, m *message.GroupMessage) {
 	}
 }
 
+// records lists the gaps recorded on disk.
+func (q *fakeQQ) records(t *testing.T) (names []string) {
+	t.Helper()
+	files, err := os.ReadDir(q.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		names = append(names, file.Name())
+	}
+	return names
+}
+
 func checkSeqs(t *testing.T, what string, got, want any) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
@@ -107,7 +124,7 @@ func checkSeqs(t *testing.T, what string, got, want any) {
 }
 
 func TestSeqGapFillsExactlyTheMissingSeqs(t *testing.T) {
-	q := newFakeQQ()
+	q := newFakeQQ(t)
 	for s := int64(1); s <= 10; s++ {
 		q.onServer(groupMsg(1, s))
 	}
@@ -122,7 +139,7 @@ func TestSeqGapFillsExactlyTheMissingSeqs(t *testing.T) {
 }
 
 func TestSeqGapLatePushIsNotDuplicated(t *testing.T) {
-	q := newFakeQQ()
+	q := newFakeQQ(t)
 	for s := int64(1); s <= 10; s++ {
 		q.onServer(groupMsg(1, s))
 	}
@@ -139,7 +156,7 @@ func TestSeqGapLatePushIsNotDuplicated(t *testing.T) {
 }
 
 func TestSeqGapFragmentedMessage(t *testing.T) {
-	q := newFakeQQ()
+	q := newFakeQQ(t)
 	q.onServer(groupMsg(1, 1), groupMsg(1, 2), fragmentedMsg(1, 3, 3), groupMsg(1, 6), groupMsg(1, 7))
 	f := q.filler()
 
@@ -152,7 +169,7 @@ func TestSeqGapFragmentedMessage(t *testing.T) {
 
 	// The history returns the long message for a gap that holds its first
 	// fragment; it was pushed late, during the wait, and is not sent again.
-	q = newFakeQQ()
+	q = newFakeQQ(t)
 	q.onServer(groupMsg(1, 1), groupMsg(1, 2), fragmentedMsg(1, 3, 3), groupMsg(1, 6))
 	f = q.filler()
 	q.push(f, groupMsg(1, 1))
@@ -164,7 +181,7 @@ func TestSeqGapFragmentedMessage(t *testing.T) {
 }
 
 func TestSeqGapAfterRestartUsesTheStore(t *testing.T) {
-	q := newFakeQQ()
+	q := newFakeQQ(t)
 	for s := int64(1); s <= 10; s++ {
 		q.onServer(groupMsg(1, s), groupMsg(2, s))
 	}
@@ -192,7 +209,7 @@ func TestSeqGapAfterRestartUsesTheStore(t *testing.T) {
 }
 
 func TestSeqGapRequestCap(t *testing.T) {
-	q := newFakeQQ()
+	q := newFakeQQ(t)
 	for s := int64(1); s <= 1000; s++ {
 		q.onServer(groupMsg(1, s))
 	}
@@ -209,7 +226,7 @@ func TestSeqGapRequestCap(t *testing.T) {
 	checkSeqs(t, "delivered", len(q.delivered), 201)
 
 	// Failed requests count against the cap too.
-	q = newFakeQQ()
+	q = newFakeQQ(t)
 	q.fail = true
 	f = q.filler()
 	q.push(f, groupMsg(1, 1))
@@ -217,4 +234,56 @@ func TestSeqGapRequestCap(t *testing.T) {
 	f.running.Wait()
 	checkSeqs(t, "requests", len(q.requests), seqGapMaxRequests)
 	checkSeqs(t, "delivered", q.delivered, []int64{1, 5})
+	checkSeqs(t, "records", q.records(t), []string(nil)) // given up, not kept
+}
+
+func TestSeqGapResumesAfterRestart(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		stop func(f *seqGapFiller, stopped chan struct{}) // where the first run stops
+	}{
+		{"stopped during the wait", func(f *seqGapFiller, stopped chan struct{}) {
+			f.wait = time.Hour
+			close(stopped)
+		}},
+		{"stopped in the middle of a fill", func(f *seqGapFiller, stopped chan struct{}) {
+			deliver := f.deliver
+			f.deliver = func(m *message.GroupMessage) bool {
+				if m.Id == 5 {
+					close(stopped)
+					select {}
+				}
+				return deliver(m)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q := newFakeQQ(t)
+			for s := int64(1); s <= 10; s++ {
+				q.onServer(groupMsg(1, s))
+			}
+			f, stopped := q.filler(), make(chan struct{})
+			c.stop(f, stopped)
+			q.push(f, groupMsg(1, 3))
+			newer := groupMsg(1, 7)
+			f.pushed(newer)
+			// Once seq 7 is stored, a restart does not look below it.
+			checkSeqs(t, "records before the newer message is stored", q.records(t), []string{"1-4-6"})
+			q.deliver(newer)
+			<-stopped
+
+			if err := os.WriteFile(path.Join(q.dir, "0-broken"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			q.latest[1] = 9
+			f = q.filler()
+			f.resume()
+			f.sweep([]int64{1})
+			f.running.Wait()
+
+			sort.Slice(q.delivered, func(i, j int) bool { return q.delivered[i] < q.delivered[j] })
+			checkSeqs(t, "delivered", q.delivered, []int64{3, 4, 5, 6, 7, 8, 9})
+			checkSeqs(t, "records", q.records(t), []string{"0-broken"})
+		})
+	}
 }

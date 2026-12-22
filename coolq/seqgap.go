@@ -3,6 +3,8 @@ package coolq
 import (
 	"context"
 	"fmt"
+	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +21,9 @@ import (
 // message (a long message sent in N fragments takes N seqs). When a pushed
 // message's seq jumps past the last one seen, the messages in between were not
 // pushed to this client, for example while it restarted or reconnected. They
-// are fetched from the group history and handled like pushed messages.
+// are fetched from the group history and handled like pushed messages. A gap is
+// kept on disk until its fill ends, because a restart looks only above the
+// newest stored seq and would not find it again.
 const (
 	// Pushes are decoded concurrently and may arrive out of order, so a gap is
 	// fetched only after the pushes still in flight had time to arrive.
@@ -46,6 +50,7 @@ type seqGapFiller struct {
 	mu     sync.Mutex
 	groups map[int64]*groupSeqState
 
+	dir     string // holds an empty file named group-from-to for each open gap
 	wait    time.Duration
 	limiter *rate.Limiter // shared by every history and group info request
 
@@ -60,6 +65,7 @@ type seqGapFiller struct {
 func newSeqGapFiller(bot *CQBot) *seqGapFiller {
 	return &seqGapFiller{
 		groups:  map[int64]*groupSeqState{},
+		dir:     "data/seqgaps",
 		wait:    seqGapWait,
 		limiter: rate.NewLimiter(rate.Every(time.Second), 1),
 		stored:  storedGroupMessage,
@@ -182,10 +188,35 @@ func (f *seqGapFiller) sweep(groups []int64) {
 	}
 }
 
+// resume schedules the gaps whose fill the previous run did not end.
+func (f *seqGapFiller) resume() {
+	_ = os.MkdirAll(f.dir, 0o755)
+	records, err := os.ReadDir(f.dir)
+	if err != nil {
+		log.Warnf("消息序号缺口文件夹 %v 不可用, 重启后将不会继续补发: %v", f.dir, err)
+	}
+	for _, record := range records {
+		var group, from, to int64
+		if _, err := fmt.Sscanf(record.Name(), "%d-%d-%d", &group, &from, &to); err != nil {
+			log.Warnf("跳过无法识别的消息序号缺口文件 %v: %v", record.Name(), err)
+			continue
+		}
+		f.schedule(group, from, to)
+	}
+}
+
+// schedule records a gap before it returns, so that the record is on disk
+// before the message that revealed the gap is stored, and fills it later.
 func (f *seqGapFiller) schedule(group, from, to int64) {
+	record := path.Join(f.dir, fmt.Sprintf("%d-%d-%d", group, from, to))
+	if err := os.WriteFile(record, nil, 0o600); err != nil {
+		log.Warnf("保存群 %v 消息序号缺口 %v-%v 失败, 重启后将不会继续补发: %v", group, from, to, err)
+	}
 	f.running.Add(1)
 	go func() {
 		defer f.running.Done()
+		// Deferred, so that a gap whose fill panics is not tried at every start.
+		defer func() { _ = os.Remove(record) }()
 		time.Sleep(f.wait)
 		f.fill(group, from, to)
 	}()
