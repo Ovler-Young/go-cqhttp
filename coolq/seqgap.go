@@ -50,6 +50,8 @@ type seqGapFiller struct {
 	mu     sync.Mutex
 	groups map[int64]*groupSeqState
 
+	skip map[int64]bool // groups whose gaps are not filled
+
 	dir     string // holds an empty file named group-from-to for each open gap
 	wait    time.Duration
 	limiter *rate.Limiter // shared by every history and group info request
@@ -63,8 +65,13 @@ type seqGapFiller struct {
 }
 
 func newSeqGapFiller(bot *CQBot) *seqGapFiller {
+	skip := map[int64]bool{}
+	for _, group := range base.SkipGapFillGroups {
+		skip[group] = true
+	}
 	return &seqGapFiller{
 		groups:  map[int64]*groupSeqState{},
+		skip:    skip,
 		dir:     "data/seqgaps",
 		wait:    seqGapWait,
 		limiter: rate.NewLimiter(rate.Every(time.Second), 1),
@@ -164,6 +171,9 @@ func (f *seqGapFiller) pushed(m *message.GroupMessage) bool {
 // lacks, so a group that stays quiet after a restart is filled too.
 func (f *seqGapFiller) sweep(groups []int64) {
 	for _, group := range groups {
+		if f.skip[group] {
+			continue
+		}
 		if f.limiter.Wait(context.Background()) != nil {
 			return
 		}
@@ -209,6 +219,10 @@ func (f *seqGapFiller) resume() {
 // before the message that revealed the gap is stored, and fills it later.
 func (f *seqGapFiller) schedule(group, from, to int64) {
 	record := path.Join(f.dir, fmt.Sprintf("%d-%d-%d", group, from, to))
+	if f.skip[group] {
+		_ = os.Remove(record) // left by a run that still filled this group
+		return
+	}
 	if err := os.WriteFile(record, nil, 0o600); err != nil {
 		log.Warnf("保存群 %v 消息序号缺口 %v-%v 失败, 重启后将不会继续补发: %v", group, from, to, err)
 	}

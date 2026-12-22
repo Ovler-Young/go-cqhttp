@@ -2,10 +2,12 @@ package coolq
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -285,5 +287,54 @@ func TestSeqGapResumesAfterRestart(t *testing.T) {
 			checkSeqs(t, "delivered", q.delivered, []int64{3, 4, 5, 6, 7, 8, 9})
 			checkSeqs(t, "records", q.records(t), []string{"0-broken"})
 		})
+	}
+}
+
+func TestSeqGapSkipsListedGroups(t *testing.T) {
+	q := newFakeQQ(t)
+	for _, group := range []int64{1, 2} {
+		for s := int64(1); s <= 10; s++ {
+			q.onServer(groupMsg(group, s))
+		}
+		// The previous run stored seq 4 and left the gap 2-3 open.
+		q.store[seqKey{group, 4}] = true
+		q.latest[group] = 6
+		if err := os.WriteFile(path.Join(q.dir, fmt.Sprintf("%d-2-3", group)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := q.filler()
+	f.skip = map[int64]bool{1: true}
+	var asked []int64
+	lastSeq := f.lastSeq
+	f.lastSeq = func(group int64) (int64, error) {
+		asked = append(asked, group)
+		return lastSeq(group)
+	}
+	noRecord := func(after string) {
+		t.Helper()
+		for _, name := range q.records(t) {
+			if strings.HasPrefix(name, "1-") {
+				t.Errorf("record %v of the listed group after %v", name, after)
+			}
+		}
+	}
+
+	f.resume()
+	noRecord("resume")
+	f.sweep([]int64{1, 2})
+	noRecord("sweep")
+	q.push(f, groupMsg(1, 9))
+	noRecord("a seq jump")
+	q.push(f, groupMsg(2, 9))
+	f.running.Wait()
+
+	checkSeqs(t, "groups asked for their last seq", asked, []int64{2})
+	sort.Slice(q.requests, func(i, j int) bool { return q.requests[i][1] < q.requests[j][1] })
+	checkSeqs(t, "requests", q.requests, [][3]int64{{2, 2, 3}, {2, 5, 6}, {2, 7, 8}})
+	sort.Slice(q.delivered, func(i, j int) bool { return q.delivered[i] < q.delivered[j] })
+	checkSeqs(t, "delivered", q.delivered, []int64{2, 3, 5, 6, 7, 8, 9, 9})
+	if !q.store[seqKey{1, 9}] {
+		t.Error("pushed message of the listed group not delivered")
 	}
 }
