@@ -2059,12 +2059,12 @@ func (bot *CQBot) CQGetQzoneFeeds(attachInfo string) global.MSG {
 //
 // @route(get_group_album_upload)
 func (bot *CQBot) CQGetGroupAlbumUpload(groupID int64, albumID, batchID string) global.MSG {
-	items, err := bot.Client.GetGroupAlbumUpload(groupID, albumID, batchID)
+	upload, err := bot.Client.GetGroupAlbumUpload(groupID, albumID, batchID)
 	if err != nil {
 		log.Warnf("获取群相册上传时出现错误: %v", err)
 		return Failed(100, "GET_GROUP_ALBUM_UPLOAD_ERROR", err.Error())
 	}
-	return OK(global.MSG{"items": items})
+	return OK(upload)
 }
 
 // CQGetVersionInfo 获取版本信息
