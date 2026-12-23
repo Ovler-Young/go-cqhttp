@@ -2055,7 +2055,7 @@ func (bot *CQBot) CQGetQzoneFeeds(attachInfo string) global.MSG {
 	return OK(json.RawMessage(body))
 }
 
-// CQGetGroupAlbumUpload 扩展API-获取群相册一次上传的图片和视频, 最多前 9 项
+// CQGetGroupAlbumUpload 扩展API-获取群相册一次上传的图片和视频
 //
 // @route(get_group_album_upload)
 func (bot *CQBot) CQGetGroupAlbumUpload(groupID int64, albumID, batchID string) global.MSG {
