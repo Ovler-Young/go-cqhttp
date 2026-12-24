@@ -660,6 +660,16 @@ func (bot *CQBot) ConvertElement(spec *onebot.Spec, elem msg.Element, sourceType
 				id = 40000
 			}
 		default:
+			i, _ := strconv.ParseInt(elem.Get("subType"), 10, 64)
+			bizType := message.ImageBizType(i)
+			switch img := img.(type) {
+			case *msg.LocalImage:
+				img.ImageBizType = bizType
+			case *message.GroupImageElement:
+				img.ImageBizType = bizType
+			case *message.FriendImageElement:
+				img.ImageBizType = bizType
+			}
 			return img, nil
 		}
 		switch img := img.(type) {

@@ -23,8 +23,9 @@ type LocalImage struct {
 	File   string
 	URL    string
 
-	Flash    bool
-	EffectID int32
+	Flash        bool
+	EffectID     int32
+	ImageBizType message.ImageBizType
 }
 
 // Type implements the message.IMessageElement.

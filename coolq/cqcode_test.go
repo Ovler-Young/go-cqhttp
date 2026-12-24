@@ -7,6 +7,7 @@ import (
 	"github.com/Ovler-Young/MiraiGo/message"
 
 	"github.com/Ovler-Young/go-cqhttp/internal/msg"
+	"github.com/Ovler-Young/go-cqhttp/pkg/onebot"
 )
 
 func TestMarketFaceToElements(t *testing.T) {
@@ -49,5 +50,35 @@ func TestFriendImageToElementsSubType(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSendImageSubType(t *testing.T) {
+	tests := []struct {
+		code string
+		want message.ImageBizType
+	}{
+		{"[CQ:image,subType=1,file=base64://R0lGODlh]", message.CustomFaceImage},
+		{"[CQ:image,subType=0,file=base64://R0lGODlh]", message.UnknownBizType},
+		{"[CQ:image,file=base64://R0lGODlh]", message.UnknownBizType},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			elems := new(CQBot).ConvertStringMessage(onebot.V11, tt.code, message.SourcePrivate)
+			if len(elems) != 1 {
+				t.Fatalf("got %d elements, want 1", len(elems))
+			}
+			local, ok := elems[0].(*msg.LocalImage)
+			if !ok {
+				t.Fatalf("got %T, want a local image", elems[0])
+			}
+			group, private := new(message.GroupImageElement), new(message.FriendImageElement)
+			copyImageOptions(group, local)
+			copyImageOptions(private, local)
+			if local.ImageBizType != tt.want || group.ImageBizType != tt.want || private.ImageBizType != tt.want {
+				t.Errorf("biz type: local %d, group %d, private %d, want %d",
+					local.ImageBizType, group.ImageBizType, private.ImageBizType, tt.want)
+			}
+		})
 	}
 }

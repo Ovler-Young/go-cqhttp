@@ -185,14 +185,21 @@ func (bot *CQBot) uploadLocalImage(target message.Source, img *msg.LocalImage) (
 	if err != nil {
 		return nil, err
 	}
-	switch i := i.(type) {
+	copyImageOptions(i, img)
+	return i, err
+}
+
+// copyImageOptions 将本地图片的闪照, 秀图和子类型选项复制到上传后的图片
+func copyImageOptions(uploaded message.IMessageElement, img *msg.LocalImage) {
+	switch i := uploaded.(type) {
 	case *message.GroupImageElement:
 		i.Flash = img.Flash
 		i.EffectID = img.EffectID
+		i.ImageBizType = img.ImageBizType
 	case *message.FriendImageElement:
 		i.Flash = img.Flash
+		i.ImageBizType = img.ImageBizType
 	}
-	return i, err
 }
 
 // uploadLocalVideo 上传本地短视频至群聊
