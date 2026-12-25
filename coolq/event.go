@@ -477,7 +477,8 @@ func (bot *CQBot) offlineFileEvent(c *client.QQClient, e *client.OfflineFileEven
 	}
 	log.Infof("好友 %v(%v) 发送了离线文件 %v", f.Nickname, f.Uin, e.FileName)
 	bot.dispatchEvent("notice/offline_file", global.MSG{
-		"user_id": e.Sender,
+		"user_id":   e.Sender,
+		"target_id": e.Target,
 		"file": global.MSG{
 			"name": e.FileName,
 			"size": e.FileSize,
