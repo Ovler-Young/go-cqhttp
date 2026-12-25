@@ -1427,6 +1427,7 @@ QQ 空间接口返回的 JSON, 不做改动。请求失败或返回内容不是 
 | `post_type`   | string | `notice`       | 上报类型 |
 | `notice_type` | string | `offline_file` | 消息类型 |
 | `user_id`     | int64  |                | 发送者id |
+| `target_id`   | int64  |                | 接收者id |
 | `file`        | object |                | 文件数据 |
 
 **file object**

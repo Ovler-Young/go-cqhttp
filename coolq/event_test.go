@@ -2,10 +2,13 @@ package coolq
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"testing"
 
+	"github.com/Ovler-Young/MiraiGo/client"
 	"github.com/Ovler-Young/MiraiGo/message"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Ovler-Young/go-cqhttp/internal/cache"
 )
@@ -56,5 +59,44 @@ func TestHasNoPath(t *testing.T) {
 	}
 	if hasNoPath(goodImageURL) {
 		t.Errorf("hasNoPath(%q) = true, want false", goodImageURL)
+	}
+}
+
+func TestOfflineFileEventNamesSenderAndRecipient(t *testing.T) {
+	const self, friend = 10001, 10002
+	var got []byte
+	bot := &CQBot{Client: &client.QQClient{Uin: self, FriendList: []*client.FriendInfo{{Uin: friend}}}}
+	bot.OnEventPush(func(e *Event) { got = append([]byte(nil), e.JSONBytes()...) })
+
+	for _, c := range []struct {
+		name           string
+		sender, target int64
+	}{
+		{"sent by the account itself", self, friend},
+		{"sent by a friend", friend, self},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got = nil
+			bot.offlineFileEvent(bot.Client, &client.OfflineFileEvent{
+				FileName: "a.txt", FileSize: 3, DownloadUrl: "http://example.com/a", Sender: c.sender, Target: c.target,
+			})
+			var ev struct {
+				NoticeType string `json:"notice_type"`
+				UserID     int64  `json:"user_id"`
+				TargetID   int64  `json:"target_id"`
+				File       struct {
+					Name string
+					Size int64
+					URL  string
+				}
+			}
+			require.NoError(t, json.Unmarshal(got, &ev))
+			require.Equal(t, "offline_file", ev.NoticeType)
+			require.Equal(t, c.sender, ev.UserID)
+			require.Equal(t, c.target, ev.TargetID)
+			require.Equal(t, "a.txt", ev.File.Name)
+			require.Equal(t, int64(3), ev.File.Size)
+			require.Equal(t, "http://example.com/a", ev.File.URL)
+		})
 	}
 }
