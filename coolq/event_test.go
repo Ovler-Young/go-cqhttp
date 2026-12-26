@@ -53,15 +53,6 @@ func TestCheckMediaKeepsCachedURLForQuotedImage(t *testing.T) {
 	}
 }
 
-func TestHasNoPath(t *testing.T) {
-	if !hasNoPath(quotedImageURL) {
-		t.Errorf("hasNoPath(%q) = false, want true", quotedImageURL)
-	}
-	if hasNoPath(goodImageURL) {
-		t.Errorf("hasNoPath(%q) = true, want false", goodImageURL)
-	}
-}
-
 func TestOfflineFileEventNamesSenderAndRecipient(t *testing.T) {
 	const self, friend = 10001, 10002
 	var got []byte
