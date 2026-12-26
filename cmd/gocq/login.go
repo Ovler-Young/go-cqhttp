@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -111,6 +112,11 @@ func qrcodeLogin() error {
 // servers only once, and one that connects again can take that for a lost
 // connection and disconnect up to 30 seconds later, in the middle of a login.
 func fetchQRCode() (*client.QRCodeLoginResponse, error) {
+	// A new client asks for a key and the server list through these two, which
+	// have no time limit. Later requests use them too, so the limit ends here.
+	http.DefaultClient.Timeout, utils.Client.Timeout = 30*time.Second, 30*time.Second
+	defer func() { http.DefaultClient.Timeout, utils.Client.Timeout = 0, 0 }()
+
 	cli.Disconnect()
 	cli.Release()
 	cli = newClient()
