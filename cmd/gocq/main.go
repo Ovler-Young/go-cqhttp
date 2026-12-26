@@ -169,6 +169,8 @@ func LoginInteract() {
 		}
 	}
 
+	// A process that was killed leaves its code behind.
+	_ = os.Remove("qrcode.png")
 	if (base.Account.Uin == 0 || (base.Account.Password == "" && !base.Account.Encrypt)) && !global.PathExists("session.token") {
 		log.Warn("账号密码未配置, 将使用二维码登录.")
 		if !base.FastStart {
