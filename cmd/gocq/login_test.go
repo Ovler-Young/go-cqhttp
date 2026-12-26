@@ -26,12 +26,13 @@ func TestWaitForScan(t *testing.T) {
 	const noAnswer client.QRCodeLoginState = -1
 	timedOut := errors.New("Packet timed out")
 	login := new(client.QRCodeLoginInfo)
-	// The answers to the queries for each code. The first code cannot be fetched.
+	// The answers to the queries for each code, nil if it cannot be fetched.
 	codes := [][]client.QRCodeLoginState{
 		nil,
 		{client.QRCodeWaitingForScan, client.QRCodeWaitingForScan, client.QRCodeTimeout},
 		{client.QRCodeWaitingForScan, client.QRCodeWaitingForConfirm, client.QRCodeCanceled},
 		{client.QRCodeWaitingForScan, noAnswer},
+		nil,
 		{client.QRCodeTimeout},
 		{client.QRCodeWaitingForScan, client.QRCodeWaitingForConfirm, client.QRCodeConfirmed},
 	}
@@ -65,6 +66,7 @@ func TestWaitForScan(t *testing.T) {
 	sleep := func(d time.Duration) {
 		if d == qrcodeRetryDelay {
 			pauses++
+			require.NoFileExists(t, "qrcode.png", "a dead code is still shown")
 		}
 	}
 

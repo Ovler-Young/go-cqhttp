@@ -98,7 +98,7 @@ const qrcodeRetryDelay = 5 * time.Second
 
 func qrcodeLogin() error {
 	info := waitForScan(fetchQRCode, func(sig []byte) (*client.QRCodeLoginResponse, error) {
-		return cli.QueryQRCodeStatus(sig) // fetchQRCode may have replaced cli
+		return cli.QueryQRCodeStatus(sig) // fetchQRCode replaces cli
 	}, time.Sleep)
 	res, err := cli.QRCodeLogin(info)
 	if err != nil {
@@ -107,21 +107,20 @@ func qrcodeLogin() error {
 	return loginResponseProcessor(res)
 }
 
-// fetchQRCode asks for a new code. A client looks up the servers only once, so
-// after an error the next try gets a new client.
+// fetchQRCode asks for a new code with a new client. A client looks up the
+// servers only once, and one that connects again can take that for a lost
+// connection and disconnect up to 30 seconds later, in the middle of a login.
 func fetchQRCode() (*client.QRCodeLoginResponse, error) {
-	rsp, err := cli.FetchQRCodeCustomSize(1, 2, 1)
-	if err != nil {
-		cli.Disconnect()
-		cli.Release()
-		cli = newClient()
-		cli.UseDevice(device)
-	}
-	return rsp, err
+	cli.Disconnect()
+	cli.Release()
+	cli = newClient()
+	cli.UseDevice(device)
+	return cli.FetchQRCodeCustomSize(1, 2, 1)
 }
 
 // waitForScan keeps the code to scan in qrcode.png until one is confirmed. A
-// code that runs out, is cancelled or gets no answer is followed by a new one.
+// code that runs out, is cancelled or gets no answer is removed at once and
+// followed by a new one.
 func waitForScan(
 	fetch func() (*client.QRCodeLoginResponse, error),
 	query func(sig []byte) (*client.QRCodeLoginResponse, error),
@@ -170,6 +169,7 @@ func waitForScan(
 				// ignore
 			}
 		}
+		_ = os.Remove("qrcode.png")
 	}
 }
 
