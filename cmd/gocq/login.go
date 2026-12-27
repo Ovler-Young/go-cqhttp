@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -93,51 +94,88 @@ func printQRCode(imgData []byte) {
 	_, _ = colorable.NewColorableStdout().Write(buf)
 }
 
+// qrcodeRetryDelay is the pause between a code that failed and the next one.
+const qrcodeRetryDelay = 5 * time.Second
+
 func qrcodeLogin() error {
-	rsp, err := cli.FetchQRCodeCustomSize(1, 2, 1)
+	info := waitForScan(fetchQRCode, func(sig []byte) (*client.QRCodeLoginResponse, error) {
+		return cli.QueryQRCodeStatus(sig) // fetchQRCode replaces cli
+	}, time.Sleep)
+	res, err := cli.QRCodeLogin(info)
 	if err != nil {
 		return err
 	}
-	_ = os.WriteFile("qrcode.png", rsp.ImageData, 0o644)
+	return loginResponseProcessor(res)
+}
+
+// fetchQRCode asks for a new code with a new client. A client looks up the
+// servers only once, and one that connects again can take that for a lost
+// connection and disconnect up to 30 seconds later, in the middle of a login.
+func fetchQRCode() (*client.QRCodeLoginResponse, error) {
+	// A new client asks for a key and the server list through these two, which
+	// have no time limit. Later requests use them too, so the limit ends here.
+	http.DefaultClient.Timeout, utils.Client.Timeout = 30*time.Second, 30*time.Second
+	defer func() { http.DefaultClient.Timeout, utils.Client.Timeout = 0, 0 }()
+
+	cli.Disconnect()
+	cli.Release()
+	cli = newClient()
+	cli.UseDevice(device)
+	return cli.FetchQRCodeCustomSize(1, 2, 1)
+}
+
+// waitForScan keeps the code to scan in qrcode.png until one is confirmed. A
+// code that runs out, is cancelled or gets no answer is removed at once and
+// followed by a new one.
+func waitForScan(
+	fetch func() (*client.QRCodeLoginResponse, error),
+	query func(sig []byte) (*client.QRCodeLoginResponse, error),
+	sleep func(time.Duration),
+) *client.QRCodeLoginInfo {
 	defer func() { _ = os.Remove("qrcode.png") }()
-	if cli.Uin != 0 {
-		log.Infof("请使用账号 %v 登录手机QQ扫描二维码 (qrcode.png) : ", cli.Uin)
-	} else {
-		log.Infof("请使用手机QQ扫描二维码 (qrcode.png) : ")
-	}
-	time.Sleep(time.Second)
-	printQRCode(rsp.ImageData)
-	s, err := cli.QueryQRCodeStatus(rsp.Sig)
-	if err != nil {
-		return err
-	}
-	prevState := s.State
-	for {
-		time.Sleep(time.Second)
-		s, _ = cli.QueryQRCodeStatus(rsp.Sig)
-		if s == nil {
+	for ; ; sleep(qrcodeRetryDelay) {
+		rsp, err := fetch()
+		if err != nil {
+			log.Warnf("获取二维码失败: %v", err)
 			continue
 		}
-		if prevState == s.State {
-			continue
+		_ = os.WriteFile("qrcode.png", rsp.ImageData, 0o644)
+		if cli.Uin != 0 {
+			log.Infof("请使用账号 %v 登录手机QQ扫描二维码 (qrcode.png) : ", cli.Uin)
+		} else {
+			log.Infof("请使用手机QQ扫描二维码 (qrcode.png) : ")
 		}
-		prevState = s.State
-		switch s.State {
-		case client.QRCodeCanceled:
-			log.Fatalf("扫码被用户取消.")
-		case client.QRCodeTimeout:
-			log.Fatalf("二维码过期")
-		case client.QRCodeWaitingForConfirm:
-			log.Infof("扫码成功, 请在手机端确认登录.")
-		case client.QRCodeConfirmed:
-			res, err := cli.QRCodeLogin(s.LoginInfo)
+		sleep(time.Second)
+		printQRCode(rsp.ImageData)
+		prevState := rsp.State
+	poll:
+		for {
+			sleep(time.Second)
+			s, err := query(rsp.Sig)
 			if err != nil {
-				return err
+				log.Warnf("查询二维码状态失败: %v", err)
+				break
 			}
-			return loginResponseProcessor(res)
-		case client.QRCodeImageFetch, client.QRCodeWaitingForScan:
-			// ignore
+			if prevState == s.State {
+				continue
+			}
+			prevState = s.State
+			switch s.State {
+			case client.QRCodeCanceled:
+				log.Warnf("扫码被用户取消.")
+				break poll
+			case client.QRCodeTimeout:
+				log.Warnf("二维码过期")
+				break poll
+			case client.QRCodeWaitingForConfirm:
+				log.Infof("扫码成功, 请在手机端确认登录.")
+			case client.QRCodeConfirmed:
+				return s.LoginInfo
+			case client.QRCodeImageFetch, client.QRCodeWaitingForScan:
+				// ignore
+			}
 		}
+		_ = os.Remove("qrcode.png")
 	}
 }
 
