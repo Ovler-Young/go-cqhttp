@@ -18,8 +18,10 @@ import (
 	"path"
 	"regexp"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Ovler-Young/MiraiGo/utils"
@@ -77,6 +79,23 @@ type HTTPClient struct {
 	eventDir        string // events not answered yet, one file each
 	MaxRetries      uint64
 	RetriesInterval uint64
+
+	lock    sync.Mutex
+	waiting map[int64]*privateQueue // private chats with events that wait for the server
+}
+
+// event is an event on its way to the server.
+type event struct {
+	chat    int64 // the private chat it belongs to, 0 for all other events
+	body    []byte
+	file    string // kept until the event is answered, "" for heartbeats
+	retries uint64
+}
+
+// privateQueue holds the events of a private chat that wait for the server.
+type privateQueue struct {
+	events []*event      // oldest first
+	wake   chan struct{} // ends the wait for the next retry
 }
 
 type httpCtx struct {
@@ -307,7 +326,7 @@ func runHTTP(bot *coolq.CQBot, node yaml.Node) {
 client:
 	for _, c := range conf.Post {
 		if c.URL != "" {
-			go HTTPClient{
+			go (&HTTPClient{
 				bot:             bot,
 				secret:          c.Secret,
 				addr:            c.URL,
@@ -316,13 +335,13 @@ client:
 				timeout:         conf.Timeout,
 				MaxRetries:      puint64Operator(c.MaxRetries, 3),
 				RetriesInterval: puint64Operator(c.RetriesInterval, 1500),
-			}.Run()
+			}).Run()
 		}
 	}
 }
 
 // Run 运行反向HTTP服务
-func (c HTTPClient) Run() {
+func (c *HTTPClient) Run() {
 	filter.Add(c.filter)
 	if c.timeout < 5 {
 		c.timeout = 5
@@ -349,6 +368,7 @@ func (c HTTPClient) Run() {
 	}
 	c.addr = address // clean path
 	c.client = client
+	c.waiting = make(map[int64]*privateQueue)
 	// Every post address gets every event, so each one has its own files.
 	sum := sha1.Sum([]byte(rawAddress))
 	c.eventDir = path.Join("data/events", hex.EncodeToString(sum[:8]))
@@ -359,6 +379,8 @@ func (c HTTPClient) Run() {
 		log.Warnf("事件文件夹 %v 不可用, 重启后将不会补发未送达的事件: %v", c.eventDir, err)
 	}
 	log.Infof("HTTP POST上报器已启动: %v, 上次运行未送达的事件: %d 个", rawAddress, len(leftover))
+	var others []*event
+	c.lock.Lock() // new private events come after the ones from the last run
 	c.bot.OnEventPush(c.onBotPushEvent)
 	for _, entry := range leftover {
 		file := path.Join(c.eventDir, entry.Name())
@@ -367,7 +389,16 @@ func (c HTTPClient) Run() {
 			log.Warnf("跳过无法读取的事件文件 %v: %q %v", file, body, err)
 			continue
 		}
-		c.post(body, file)
+		ev := &event{chat: privateChat(body), body: body, file: file}
+		if ev.chat != 0 {
+			c.hold(ev, true)
+		} else {
+			others = append(others, ev)
+		}
+	}
+	c.lock.Unlock()
+	for _, ev := range others {
+		c.post(ev)
 	}
 }
 
@@ -383,7 +414,7 @@ func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
 	if e.Raw.PostType == "meta_event" {
 		// Not worth keeping. Waiting here holds back the next heartbeat, so
 		// they do not pile up while the server is away.
-		c.post(e.JSONBytes(), "")
+		c.post(&event{body: e.JSONBytes()})
 		return
 	}
 	body := bytes.Clone(e.JSONBytes()) // the buffer is reused after return
@@ -391,15 +422,130 @@ func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
 	if err := os.WriteFile(file, body, 0o600); err != nil {
 		log.Warnf("保存事件 %s 失败, 重启后将不会补发: %v", body, err)
 	}
-	go c.post(body, file)
+	ev := &event{chat: privateChat(body), body: body, file: file}
+	if ev.chat != 0 {
+		c.postPrivate(ev, e.Raw.CaughtUp)
+	} else {
+		go c.post(ev)
+	}
 }
 
-// post posts an event until it is answered or the retries are used up. Any
+// privateChat returns the other side of the private chat that an event belongs
+// to, 0 if it belongs to none.
+func privateChat(body []byte) int64 {
+	f := gjson.GetManyBytes(body, "group_id", "guild_id", "user_id", "self_id", "target_id")
+	switch user := f[2].Int(); {
+	case f[0].Exists() || f[1].Exists():
+		return 0
+	case user == f[3].Int():
+		return f[4].Int()
+	default:
+		return user
+	}
+}
+
+// post posts an event until it is answered or the retries are used up.
+func (c *HTTPClient) post(ev *event) {
+	for c.try(ev) != nil {
+		time.Sleep(c.interval())
+		ev.retries++
+	}
+}
+
+// postPrivate posts an event of a private chat. If older ones of the chat wait
+// for the server, they are tried now and the event follows them. With inOrder
+// the later ones of the chat also follow this one.
+func (c *HTTPClient) postPrivate(ev *event, inOrder bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if inOrder || c.waiting[ev.chat] != nil {
+		c.hold(ev, true)
+		return
+	}
+	go c.tryPrivate(ev)
+}
+
+// hold puts an event in the queue of its chat; c.lock is held. With wake the
+// queue is tried at once instead of after the retry interval.
+func (c *HTTPClient) hold(ev *event, wake bool) {
+	q := c.waiting[ev.chat]
+	if q == nil {
+		q = &privateQueue{wake: make(chan struct{}, 1)}
+		c.waiting[ev.chat] = q
+		go c.drain(ev.chat, q)
+	}
+	q.events = append(q.events, ev)
+	sort.Slice(q.events, func(i, j int) bool { return q.events[i].file < q.events[j].file })
+	if wake {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// drain posts the events of a queue one after another until none is left. The
+// queue stays in c.waiting that long, so that new events of the chat join it.
+func (c *HTTPClient) drain(chat int64, q *privateQueue) {
+	for {
+		select {
+		case <-q.wake:
+		case <-time.After(c.interval()):
+			c.lock.Lock()
+			for _, ev := range q.events {
+				ev.retries++
+			}
+			c.lock.Unlock()
+		}
+		for {
+			c.lock.Lock()
+			if len(q.events) == 0 {
+				delete(c.waiting, chat)
+				c.lock.Unlock()
+				return
+			}
+			ev := q.events[0]
+			q.events = q.events[1:]
+			c.lock.Unlock()
+			if !c.tryPrivate(ev) {
+				break
+			}
+		}
+	}
+}
+
+// tryPrivate posts an event of a private chat once. It returns false if the
+// server is away: the event is then in the queue of its chat.
+func (c *HTTPClient) tryPrivate(ev *event) bool {
+	err := c.try(ev)
+	if err == nil {
+		return true
+	}
+	if os.IsTimeout(err) {
+		// The server has the event and is slow to answer, no other waits for it.
+		// Its repeats skip the queue, whose events have not been tried yet.
+		time.AfterFunc(c.interval(), func() {
+			ev.retries++
+			c.tryPrivate(ev)
+		})
+		return true
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.hold(ev, false)
+	return false
+}
+
+func (c *HTTPClient) interval() time.Duration {
+	return time.Millisecond * time.Duration(c.RetriesInterval)
+}
+
+// try posts an event once and returns an error if it has to be tried again. Any
 // answer, whatever its status, counts as delivered and removes the file.
-func (c *HTTPClient) post(body []byte, file string) {
+func (c *HTTPClient) try(ev *event) error {
 	defer func() {
 		if pan := recover(); pan != nil {
-			log.Warnf("处理事件 %s 时出现错误: %v \n%s", body, pan, debug.Stack())
+			log.Warnf("处理事件 %s 时出现错误: %v \n%s", ev.body, pan, debug.Stack())
 		}
 	}()
 
@@ -409,48 +555,42 @@ func (c *HTTPClient) post(body []byte, file string) {
 	header.Set("Content-Type", "application/json")
 	if c.secret != "" {
 		mac := hmac.New(sha1.New, []byte(c.secret))
-		_, _ = mac.Write(body)
+		_, _ = mac.Write(ev.body)
 		header.Set("X-Signature", "sha1="+hex.EncodeToString(mac.Sum(nil)))
 	}
 	if c.apiPort != 0 {
 		header.Set("X-API-Port", strconv.FormatInt(int64(c.apiPort), 10))
 	}
 
-	var req *http.Request
-	var res *http.Response
-	var err error
-	for i := uint64(0); i <= c.MaxRetries; i++ {
-		// see https://stackoverflow.com/questions/31337891/net-http-http-contentlength-222-with-body-length-0
-		// we should create a new request for every single post trial
-		req, err = http.NewRequest(http.MethodPost, c.addr, bytes.NewReader(body))
-		if err != nil {
-			log.Warnf("上报 Event 数据到 %v 时创建请求失败: %v", c.addr, err)
-			return
+	// see https://stackoverflow.com/questions/31337891/net-http-http-contentlength-222-with-body-length-0
+	// we should create a new request for every single post trial
+	req, err := http.NewRequest(http.MethodPost, c.addr, bytes.NewReader(ev.body))
+	if err != nil {
+		log.Warnf("上报 Event 数据到 %v 时创建请求失败: %v", c.addr, err)
+		return nil
+	}
+	req.Header = header
+	res, err := c.client.Do(req)
+	if err != nil {
+		if ev.retries >= c.MaxRetries {
+			log.Warnf("上报 Event 数据 %s 到 %v 失败: %v 停止上报：已达重试上限", ev.body, c.addr, err)
+			return nil
 		}
-		req.Header = header
-		res, err = c.client.Do(req) // nolint:bodyclose
-		if err == nil {
-			break
-		}
-		if i < c.MaxRetries {
-			log.Warnf("上报 Event 数据到 %v 失败: %v 将进行第 %d 次重试", c.addr, err, i+1)
-		} else {
-			log.Warnf("上报 Event 数据 %s 到 %v 失败: %v 停止上报：已达重试上限", body, c.addr, err)
-			return
-		}
-		time.Sleep(time.Millisecond * time.Duration(c.RetriesInterval))
+		log.Warnf("上报 Event 数据到 %v 失败: %v 将进行第 %d 次重试", c.addr, err, ev.retries+1)
+		return err
 	}
 	defer res.Body.Close()
-	if file != "" {
-		_ = os.Remove(file)
+	if ev.file != "" {
+		_ = os.Remove(ev.file)
 	}
 
-	log.Debugf("上报Event数据 %s 到 %v", body, c.addr)
+	log.Debugf("上报Event数据 %s 到 %v", ev.body, c.addr)
 	r, err := io.ReadAll(res.Body)
 	if err != nil {
-		return
+		return nil
 	}
 	if gjson.ValidBytes(r) {
-		c.bot.CQHandleQuickOperation(gjson.ParseBytes(body), gjson.ParseBytes(r))
+		c.bot.CQHandleQuickOperation(gjson.ParseBytes(ev.body), gjson.ParseBytes(r))
 	}
+	return nil
 }
