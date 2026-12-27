@@ -33,9 +33,16 @@ func receive(t *testing.T, ch <-chan string) string {
 	}
 }
 
+func inTempDir(t *testing.T) {
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(t.TempDir()))
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+}
+
 // startPoster starts a client that posts its events to url. The returned
-// function dispatches an event and gives its JSON.
-func startPoster(t *testing.T, url, retry string) func(typ string) string {
+// function dispatches an event, with more fields if given, and gives its JSON.
+func startPoster(t *testing.T, url, retry string) func(typ string, fields ...any) string {
 	var conf map[string]yaml.Node
 	require.NoError(t, yaml.Unmarshal([]byte(fmt.Sprintf("http: {post: [{url: '%s', %s}]}", url, retry)), &conf))
 	base.Servers = []map[string]yaml.Node{conf}
@@ -45,9 +52,13 @@ func startPoster(t *testing.T, url, retry string) func(typ string) string {
 
 	sent, returned := make(chan string, 1), make(chan string, 1)
 	bot.OnEventPush(func(e *coolq.Event) { sent <- strings.Clone(e.JSONString()) })
-	return func(typ string) string {
+	return func(typ string, fields ...any) string {
+		msg := global.MSG{"raw_message": typ, "message_id": 1}
+		for i := 0; i < len(fields); i += 2 {
+			msg[fields[i].(string)] = fields[i+1]
+		}
 		go func() {
-			bot.DispatchEvent(typ, global.MSG{"raw_message": typ, "message_id": 1})
+			bot.DispatchEvent(typ, msg)
 			returned <- typ
 		}()
 		if !strings.HasPrefix(typ, "meta_event") { // a heartbeat waits for its answer
@@ -72,11 +83,7 @@ func TestHTTPPostKeepsUnansweredEvents(t *testing.T) {
 		{"retries used up", "max-retries: 1, retries-interval: 1", 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			wd, err := os.Getwd()
-			require.NoError(t, err)
-			require.NoError(t, os.Chdir(t.TempDir()))
-			defer func() { _ = os.Chdir(wd) }()
-
+			inTempDir(t)
 			var up atomic.Bool
 			refused, got := make(chan string, 100), make(chan string, 100)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -116,4 +123,93 @@ func TestHTTPPostKeepsUnansweredEvents(t *testing.T) {
 			require.Empty(t, got)
 		})
 	}
+}
+
+func TestHTTPPostKeepsPrivateChatInOrder(t *testing.T) {
+	const held = `"held":true` // marks the events of the chat that waits
+	for _, c := range []struct {
+		name, retry    string
+		restart, timer bool
+	}{
+		{name: "new message", retry: "max-retries: 1, retries-interval: 60000"},
+		{name: "new message after a restart", retry: "max-retries: 1, retries-interval: 60000", restart: true},
+		{name: "retry timer", retry: "max-retries: 1000, retries-interval: 20", timer: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inTempDir(t)
+			var refuse atomic.Value // events with this text get no answer
+			refuse.Store("")
+			refused, chat, others := make(chan string, 1000), make(chan string, 100), make(chan string, 100)
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				switch {
+				case strings.Contains(string(body), refuse.Load().(string)):
+					refused <- string(body)
+					panic(http.ErrAbortHandler) // drops the connection without an answer
+				case strings.Contains(string(body), held):
+					chat <- string(body)
+				default:
+					others <- string(body)
+				}
+			}))
+			defer srv.Close()
+
+			send := startPoster(t, srv.URL, c.retry)
+			sendRefused := func(typ string, fields ...any) string {
+				body := send(typ, fields...)
+				receive(t, refused)
+				time.Sleep(50 * time.Millisecond) // for the client to notice
+				return body
+			}
+			want := []string{
+				sendRefused("message/private/friend", "user_id", 10001, "target_id", 1, "held", true),
+				sendRefused("message_sent/private/friend", "user_id", 1, "target_id", 10001, "held", true),
+				sendRefused("notice/friend_recall", "user_id", 10001, "held", true),
+			}
+			free := map[string]bool{sendRefused("message/private/friend", "user_id", 10002): true}
+			if c.restart {
+				free[sendRefused("message/group/normal", "user_id", 10001, "group_id", 5)] = true
+			}
+
+			refuse.Store(held)
+			if c.restart {
+				send = startPoster(t, srv.URL, c.retry)
+			}
+			free[send("message/private/friend", "user_id", 10002)] = true
+			free[send("message/group/normal", "user_id", 10001, "group_id", 5)] = true
+			for len(free) > 0 { // while the first chat still waits
+				delete(free, receive(t, others))
+			}
+
+			refuse.Store("none")
+			if !c.timer {
+				want = append(want, send("message/private/friend", "user_id", 10001, "target_id", 1, "held", true))
+			}
+			for _, body := range want {
+				require.Equal(t, body, receive(t, chat))
+			}
+			require.Eventually(t, func() bool { return len(eventFiles(t)) == 0 }, 5*time.Second, time.Millisecond)
+			require.Empty(t, chat, "each arrives once")
+		})
+	}
+}
+
+func TestHTTPPostSlowAnswerHoldsBackNothing(t *testing.T) {
+	inTempDir(t)
+	got, gaveUp := make(chan string, 100), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got <- string(body)
+		if strings.Contains(string(body), "slow") {
+			<-r.Context().Done()
+			close(gaveUp)
+		}
+	}))
+	defer srv.Close()
+
+	send := startPoster(t, srv.URL, "max-retries: 1, retries-interval: 60000")
+	require.Equal(t, send("message/private/friend", "user_id", 10001, "slow", true), receive(t, got))
+	require.Equal(t, send("message/private/friend", "user_id", 10001), receive(t, got), "before the answer")
+	<-gaveUp
+	require.Equal(t, send("message/private/friend", "user_id", 10001), receive(t, got), "after the client's timeout")
 }
