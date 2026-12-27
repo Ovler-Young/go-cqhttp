@@ -31,7 +31,7 @@ const (
 
 // catchupStart returns what starts a client with an empty store that posts its
 // events to a local server. expect checks the next private events, each as type,
-// text and time: they leave the client in this order, and each is posted once.
+// text and time: they are posted in this order, each once.
 func catchupStart(t *testing.T) (start func() *coolq.CQBot, run func(*coolq.CQBot), expect func(want ...string)) {
 	wd, err := os.Getwd()
 	require.NoError(t, err)
@@ -47,8 +47,9 @@ func catchupStart(t *testing.T) (start func() *coolq.CQBot, run func(*coolq.CQBo
 	base.PostFormat, base.ReportSelfMessage = "string", true
 	t.Cleanup(func() { base.PostFormat, base.ReportSelfMessage = "", false })
 
-	events, posts := make(chan string, 100), make(chan string, 100)
-	note := func(ch chan string, body []byte) {
+	posts := make(chan string, 100)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		ev := gjson.ParseBytes(body)
 		if ev.Get("message_type").Str != "private" {
 			return
@@ -57,11 +58,10 @@ func catchupStart(t *testing.T) (start func() *coolq.CQBot, run func(*coolq.CQBo
 		if time.Since(time.Unix(ev.Get("time").Int(), 0)).Abs() < 5*time.Second {
 			sent = "now"
 		}
-		ch <- fmt.Sprint(ev.Get("post_type"), " ", ev.Get("raw_message"), " ", sent)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		note(posts, body)
+		if ev.Get("raw_message").Str == "text11" {
+			time.Sleep(50 * time.Millisecond) // the ones after it have time to overtake it
+		}
+		posts <- fmt.Sprint(ev.Get("post_type"), " ", ev.Get("raw_message"), " ", sent)
 	}))
 	t.Cleanup(srv.Close)
 	start = func() *coolq.CQBot {
@@ -71,22 +71,16 @@ func catchupStart(t *testing.T) (start func() *coolq.CQBot, run func(*coolq.CQBo
 		return coolq.NewQQBot(cli)
 	}
 	run = func(bot *coolq.CQBot) {
-		bot.HoldPrivateMessages() // until both reporters are there
 		bot.Start()
 		base.Servers = []map[string]yaml.Node{config(fmt.Sprintf("http: {post: [{url: '%s'}]}", srv.URL))}
 		servers.Run(bot)
-		require.Eventually(t, func() bool { return bot.Reporters() == 1 }, 5*time.Second, time.Millisecond)
-		bot.OnEventPush(func(e *coolq.Event) { note(events, e.JSONBytes()) })
-		bot.ReleasePrivateMessages()
+		require.Eventually(t, func() bool { return !bot.Holding() }, 5*time.Second, time.Millisecond)
 	}
 	expect = func(want ...string) {
-		var posted []string
 		for _, w := range want {
-			require.Equal(t, w, receive(t, events))
-			posted = append(posted, receive(t, posts))
+			require.Equal(t, w, receive(t, posts))
 		}
-		require.ElementsMatch(t, want, posted)
-		require.Never(t, func() bool { return len(events)+len(posts) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
+		require.Never(t, func() bool { return len(posts) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
 	}
 	return start, run, expect
 }
@@ -118,9 +112,10 @@ func TestPrivateMessagesDuringRestart(t *testing.T) {
 	run(bot)
 	known := catchupMessage(catchupFriend, 1, 1, stop-20)
 	bot.PushPrivate(known)
+	expect("message text1 now")
 	fromPhone := catchupMessage(catchupSelf, 22912, 2, stop-10)
 	bot.PushPrivate(fromPhone)
-	expect("message text1 now", "message_sent text2 now")
+	expect("message_sent text2 now")
 	bot.Client.GroupList = []*client.GroupInfo{{Code: 5, Members: []*client.GroupMemberInfo{{Uin: catchupFriend}}}}
 	bot.PushGroup(&message.GroupMessage{Id: 1, GroupCode: 5, Time: int32(stop), Sender: &message.Sender{Uin: catchupFriend}})
 	sent := catchupMessage(catchupSelf, 22911, 3, stop+1)
@@ -139,14 +134,14 @@ func TestPrivateMessagesDuringRestart(t *testing.T) {
 	bot.HandOver(handedOver(catchupMessage(catchupFriend, 7, 999, stop-1)))
 	bot.PushPrivate(catchupMessage(catchupFriend, 6, 14, stop+30))
 	run(bot)
+	bot.PushPrivate(catchupMessage(catchupFriend, 8, 15, stop+40))
 	expect(
 		fmt.Sprint("message_sent text11 ", stop+2),
 		fmt.Sprint("message text12 ", stop+20),
 		fmt.Sprint("message text13 ", stop+20),
 		fmt.Sprint("message text14 ", stop+30),
+		"message text15 now",
 	)
-	bot.PushPrivate(catchupMessage(catchupFriend, 8, 15, stop+40))
-	expect("message text15 now")
 
 	var skipped []string
 	for _, entry := range logs.AllEntries() {

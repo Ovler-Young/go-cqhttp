@@ -424,7 +424,7 @@ func (c *HTTPClient) onBotPushEvent(e *coolq.Event) {
 	}
 	ev := &event{chat: privateChat(body), body: body, file: file}
 	if ev.chat != 0 {
-		c.postPrivate(ev)
+		c.postPrivate(ev, e.Raw.CaughtUp)
 	} else {
 		go c.post(ev)
 	}
@@ -453,11 +453,12 @@ func (c *HTTPClient) post(ev *event) {
 }
 
 // postPrivate posts an event of a private chat. If older ones of the chat wait
-// for the server, they are tried now and the event follows them.
-func (c *HTTPClient) postPrivate(ev *event) {
+// for the server, they are tried now and the event follows them. With inOrder
+// the later ones of the chat also follow this one.
+func (c *HTTPClient) postPrivate(ev *event, inOrder bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	if c.waiting[ev.chat] != nil {
+	if inOrder || c.waiting[ev.chat] != nil {
 		c.hold(ev, true)
 		return
 	}

@@ -17,6 +17,13 @@ func (bot *CQBot) Reporters() int {
 	return len(bot.events)
 }
 
+// Holding tells external tests whether private messages are held back.
+func (bot *CQBot) Holding() bool {
+	bot.held.mu.Lock()
+	defer bot.held.mu.Unlock()
+	return bot.held.holds > 0
+}
+
 // PushPrivate, PushGroup and HandOver let external tests act as the QQ server.
 func (bot *CQBot) PushPrivate(m *message.PrivateMessage) { bot.privateMessageEvent(bot.Client, m) }
 func (bot *CQBot) PushGroup(m *message.GroupMessage)     { bot.groupMessageEvent(bot.Client, m) }

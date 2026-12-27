@@ -42,6 +42,8 @@ type event struct {
 	Time       int64
 	SelfID     int64
 	Others     global.MSG
+
+	CaughtUp bool // a private message that waited, so others of its chat may follow at once
 }
 
 func (ev *event) MarshalJSON() ([]byte, error) {
@@ -236,7 +238,7 @@ func (bot *CQBot) offlinePrivateMessageEvent(_ *client.QQClient, m *client.Offli
 			log.Warnf("未上报较早的私聊消息: 发送者 %v, 序号 %v, 时间 %v", m.Sender, m.Id, time.Unix(int64(m.Time), 0).Format(time.DateTime))
 			return true
 		}
-		bot.handlePrivateMessage(m.Parse(), int64(m.Time))
+		bot.handlePrivateMessage(m.Parse(), true)
 		return false
 	}
 	if !bot.held.hold(m.Time, m.Id, deliver) {
@@ -249,15 +251,16 @@ func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMess
 		if f := bot.Client.FindFriend(m.Sender.Uin); f != nil { // may have been loaded since
 			m.Sender.Nickname = f.Nickname
 		}
-		bot.handlePrivateMessage(m, int64(m.Time))
+		bot.handlePrivateMessage(m, true)
 		return false
 	}) {
-		bot.handlePrivateMessage(m, time.Now().Unix())
+		bot.handlePrivateMessage(m, false)
 	}
 }
 
-// handlePrivateMessage reports a private message with t as the event's time.
-func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, t int64) {
+// handlePrivateMessage reports a private message. The event of one that waited
+// has the time it was sent.
+func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, caughtUp bool) {
 	bot.checkMedia(m.Elements, m.Sender.Uin)
 	source := message.Source{
 		SourceType: message.SourcePrivate,
@@ -288,7 +291,9 @@ func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, t int64) {
 		bot.received(m.Time)
 	}
 	ev := bot.event(typ, fm)
-	ev.Time = t
+	if caughtUp {
+		ev.Time, ev.CaughtUp = int64(m.Time), true
+	}
 	bot.dispatch(ev)
 }
 
