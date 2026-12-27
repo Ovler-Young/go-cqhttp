@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Ovler-Young/MiraiGo/binary"
 	"github.com/Ovler-Young/MiraiGo/client"
@@ -73,7 +77,187 @@ func (ev *event) MarshalJSON() ([]byte, error) {
 	return append([]byte(nil), buf.Bytes()...), nil
 }
 
+// heldMessages keeps private messages back while the bot is not ready for them:
+// from the start until the first reporter is there, and from a lost connection
+// until the next login is done.
+type heldMessages struct {
+	mu    sync.Mutex
+	holds int // messages are held while it is not 0
+	list  []heldMessage
+
+	newest int64 // when the newest message pushed by the server was sent
+	// A login answer also has older messages. The ones from before the bound,
+	// the newest time when the hold began, are not reported.
+	bound int64
+}
+
+type heldMessage struct {
+	time, id int32
+	deliver  func() (tooOld bool)
+}
+
+// hold keeps a message until the bot is ready. It returns false if it is.
+func (h *heldMessages) hold(time, id int32, deliver func() bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holds == 0 {
+		return false
+	}
+	h.list = append(h.list, heldMessage{time, id, deliver})
+	return true
+}
+
+// HoldPrivateMessages holds private messages back until ReleasePrivateMessages
+// is called.
+func (bot *CQBot) HoldPrivateMessages() {
+	h := &bot.held
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holds == 0 && h.newest > h.bound {
+		h.bound = h.newest
+	}
+	h.holds++
+}
+
+// ReleasePrivateMessages reports the held messages in the order they were sent.
+// The ones that arrive meanwhile follow them.
+func (bot *CQBot) ReleasePrivateMessages() {
+	h := &bot.held
+	tooOld := 0
+	for {
+		h.mu.Lock()
+		list := h.list
+		if h.holds > 1 || len(list) == 0 {
+			if h.holds > 0 {
+				h.holds--
+			}
+			if h.holds == 0 {
+				bot.storeReceived()
+			}
+			h.mu.Unlock()
+			break
+		}
+		h.list = nil
+		h.mu.Unlock()
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].time != list[j].time {
+				return list[i].time < list[j].time
+			}
+			return list[i].id < list[j].id
+		})
+		for _, m := range list {
+			func() {
+				defer func() {
+					if pan := recover(); pan != nil {
+						log.Warnf("处理私聊消息 %v 时出现错误: %v \n%s", m.id, pan, debug.Stack())
+					}
+				}()
+				if m.deliver() {
+					tooOld++
+				}
+			}()
+		}
+	}
+	if tooOld > 0 {
+		log.Warnf("登录时收到 %v 条早于上次在线时间且没有记录的私聊消息, 未上报", tooOld)
+	}
+}
+
+// received notes that the server pushed a message sent at time t. The newest
+// time is kept in the store, as the row of the account's message number 0, so
+// that the next start knows until when this one was receiving.
+func (bot *CQBot) received(t int32) {
+	h := &bot.held
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if int64(t) <= h.newest {
+		return
+	}
+	h.newest = int64(t)
+	if h.holds == 0 { // otherwise there are messages left to report
+		bot.storeReceived()
+	}
+}
+
+func (bot *CQBot) storeReceived() {
+	if bot.held.newest == 0 {
+		return
+	}
+	self := bot.Client.Uin
+	err := db.InsertPrivateMessage(&db.StoredPrivateMessage{
+		ID:         encodeMessageID(self, 0),
+		GlobalID:   db.ToGlobalID(self, 0),
+		Attribute:  &db.StoredMessageAttribute{SenderUin: self, Timestamp: bot.held.newest},
+		SessionUin: self,
+		TargetUin:  self,
+	})
+	if err != nil {
+		log.Warnf("记录聊天数据时出现错误: %v", err)
+	}
+}
+
+// loadReceived sets the bound to the time the previous run stored.
+func (bot *CQBot) loadReceived() {
+	m := &client.OfflinePrivateMessage{Sender: bot.Client.Uin, Target: bot.Client.Uin}
+	if row := storedPrivateMessage(m); row != nil {
+		bot.held.mu.Lock()
+		bot.held.bound = row.Attribute.Timestamp
+		bot.held.mu.Unlock()
+	}
+}
+
+// storedPrivateMessage returns the row with the key of m, nil if there is none.
+// The key is a 32-bit hash, so the row is checked to have the same number.
+func storedPrivateMessage(m *client.OfflinePrivateMessage) *db.StoredPrivateMessage {
+	row, err := db.GetPrivateMessageByGlobalID(db.ToGlobalID(m.Sender, m.Id))
+	if err != nil || row == nil || row.Attribute == nil || row.Attribute.SenderUin != m.Sender ||
+		row.Attribute.MessageSeq != m.Id || row.TargetUin != m.Target {
+		return nil
+	}
+	return row
+}
+
+func (bot *CQBot) offlinePrivateMessageEvent(_ *client.QQClient, m *client.OfflinePrivateMessage) {
+	if m.Sender == bot.Client.Uin && !base.ReportSelfMessage {
+		return
+	}
+	// The numbers of own messages repeat, so the same number is not enough. The
+	// time of a message sent by this client is the one of its own clock. The row
+	// is read now because a held message with the same number replaces it.
+	if row := storedPrivateMessage(m); row != nil && (row.Attribute.Timestamp == int64(m.Time) ||
+		m.InternalId != 0 && row.Attribute.InternalID == m.InternalId) {
+		return
+	}
+	deliver := func() bool {
+		bot.held.mu.Lock()
+		bound := bot.held.bound
+		bot.held.mu.Unlock()
+		if int64(m.Time) < bound {
+			log.Warnf("未上报较早的私聊消息: 发送者 %v, 序号 %v, 时间 %v", m.Sender, m.Id, time.Unix(int64(m.Time), 0).Format(time.DateTime))
+			return true
+		}
+		bot.handlePrivateMessage(m.Parse(), int64(m.Time))
+		return false
+	}
+	if !bot.held.hold(m.Time, m.Id, deliver) {
+		deliver()
+	}
+}
+
 func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMessage) {
+	if !bot.held.hold(m.Time, m.Id, func() bool {
+		if f := bot.Client.FindFriend(m.Sender.Uin); f != nil { // may have been loaded since
+			m.Sender.Nickname = f.Nickname
+		}
+		bot.handlePrivateMessage(m, int64(m.Time))
+		return false
+	}) {
+		bot.handlePrivateMessage(m, time.Now().Unix())
+	}
+}
+
+// handlePrivateMessage reports a private message with t as the event's time.
+func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, t int64) {
 	bot.checkMedia(m.Elements, m.Sender.Uin)
 	source := message.Source{
 		SourceType: message.SourcePrivate,
@@ -100,13 +284,19 @@ func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMess
 			"age":      0,
 		},
 	}
-	bot.dispatchEvent(typ, fm)
+	if m.Sender.Uin != bot.Client.Uin { // own ones may not come from the server
+		bot.received(m.Time)
+	}
+	ev := bot.event(typ, fm)
+	ev.Time = t
+	bot.dispatch(ev)
 }
 
 func (bot *CQBot) groupMessageEvent(c *client.QQClient, m *message.GroupMessage) {
 	if m == nil || !bot.seqGaps.pushed(m) {
 		return
 	}
+	bot.received(m.Time)
 	bot.handleGroupMessage(c, m)
 }
 

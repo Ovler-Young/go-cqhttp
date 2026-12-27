@@ -389,6 +389,8 @@ func LoginInteract() {
 			return
 		}
 		log.Warnf("Bot已离线: %v", e.Message)
+		bot.HoldPrivateMessages()
+		defer func() { go bot.ReleasePrivateMessages() }()
 		time.Sleep(time.Second * time.Duration(base.Reconnect.Delay))
 		for {
 			if base.Reconnect.Disabled {
@@ -442,7 +444,8 @@ func LoginInteract() {
 		base.Account.Status = 0
 	}
 	cli.SetOnlineStatus(allowStatus[base.Account.Status])
-	servers.Run(coolq.NewQQBot(cli))
+	bot.Start()
+	servers.Run(bot)
 	log.Info("资源初始化完成, 开始处理信息.")
 	log.Info("アトリは、高性能ですから!")
 }
@@ -491,6 +494,8 @@ func PasswordHashDecrypt(encryptedPasswordHash string, key []byte) ([]byte, erro
 	return result, nil
 }
 
+var bot *coolq.CQBot // the bot of cli
+
 func newClient() *client.QQClient {
 	c := client.NewClientEmpty()
 	c.UseFragmentMessage = base.ForceFragmented
@@ -511,6 +516,7 @@ func newClient() *client.QQClient {
 		log.Infof("读取到 %v 个自定义地址.", len(addr))
 	}
 	c.SetLogger(protocolLogger{})
+	bot = coolq.NewQQBot(c) // messages can arrive from the login on
 	return c
 }
 

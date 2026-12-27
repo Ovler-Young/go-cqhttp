@@ -41,6 +41,9 @@ type CQBot struct {
 	tempSessionCache syncx.Map[int64, *client.TempSessionInfo]
 	nextTokenCache   *utils.Cache[*guildMemberPageToken]
 	seqGaps          *seqGapFiller
+
+	held      heldMessages
+	firstPush sync.Once
 }
 
 // Event 事件
@@ -70,18 +73,28 @@ func (e *Event) JSONString() string {
 	return utils.B2S(e.buffer.Bytes())
 }
 
-// NewQQBot 初始化一个QQBot实例
+// NewQQBot 初始化一个QQBot实例, 须在登录前调用. 私聊消息会保留到 Start 之后上报
 func NewQQBot(cli *client.QQClient) *CQBot {
 	bot := &CQBot{
 		Client:         cli,
 		nextTokenCache: utils.NewCache[*guildMemberPageToken](time.Second * 10),
+		held:           heldMessages{holds: 1, bound: time.Now().Unix()},
 	}
-	bot.seqGaps = newSeqGapFiller(bot)
-	bot.seqGaps.resume() // before new messages can add gaps
 	bot.Client.PrivateMessageEvent.Subscribe(bot.privateMessageEvent)
-	bot.Client.GroupMessageEvent.Subscribe(bot.groupMessageEvent)
+	bot.Client.OfflinePrivateMessageEvent.Subscribe(bot.offlinePrivateMessageEvent)
 	if base.ReportSelfMessage {
 		bot.Client.SelfPrivateMessageEvent.Subscribe(bot.privateMessageEvent)
+	}
+	return bot
+}
+
+// Start 开始处理事件, 须在登录并加载好友与群列表后调用
+func (bot *CQBot) Start() {
+	bot.loadReceived() // before new messages can move it
+	bot.seqGaps = newSeqGapFiller(bot)
+	bot.seqGaps.resume() // before new messages can add gaps
+	bot.Client.GroupMessageEvent.Subscribe(bot.groupMessageEvent)
+	if base.ReportSelfMessage {
 		bot.Client.SelfGroupMessageEvent.Subscribe(bot.groupMessageEvent)
 	}
 	bot.Client.TempMessageEvent.Subscribe(bot.tempMessageEvent)
@@ -110,8 +123,8 @@ func NewQQBot(cli *client.QQClient) *CQBot {
 	bot.Client.UserWantJoinGroupEvent.Subscribe(bot.groupJoinReqEvent)
 	bot.Client.OtherClientStatusChangedEvent.Subscribe(bot.otherClientStatusChangedEvent)
 	bot.Client.GroupDigestEvent.Subscribe(bot.groupEssenceMsg)
-	groups := make([]int64, 0, len(cli.GroupList))
-	for _, g := range cli.GroupList {
+	groups := make([]int64, 0, len(bot.Client.GroupList))
+	for _, g := range bot.Client.GroupList {
 		groups = append(groups, g.Code)
 	}
 	go bot.seqGaps.sweep(groups)
@@ -129,7 +142,8 @@ func NewQQBot(cli *client.QQClient) *CQBot {
 			})
 		}
 	}()
-	return bot
+	// Without any reporter the messages still go to the store.
+	time.AfterFunc(time.Minute, func() { bot.firstPush.Do(bot.ReleasePrivateMessages) })
 }
 
 // OnEventPush 注册事件上报函数
@@ -137,6 +151,7 @@ func (bot *CQBot) OnEventPush(f func(e *Event)) {
 	bot.lock.Lock()
 	bot.events = append(bot.events, f)
 	bot.lock.Unlock()
+	go bot.firstPush.Do(bot.ReleasePrivateMessages)
 }
 
 type worker struct {
