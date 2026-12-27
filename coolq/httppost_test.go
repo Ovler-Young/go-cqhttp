@@ -213,3 +213,41 @@ func TestHTTPPostSlowAnswerHoldsBackNothing(t *testing.T) {
 	<-gaveUp
 	require.Equal(t, send("message/private/friend", "user_id", 10001), receive(t, got), "after the client's timeout")
 }
+
+func TestHTTPPostRepeatsDoNotHoldBackTheQueue(t *testing.T) {
+	inTempDir(t)
+	var up atomic.Bool
+	refused, got, answer := make(chan string, 100), make(chan string, 100), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case !up.Load():
+			refused <- string(body)
+			panic(http.ErrAbortHandler) // drops the connection without an answer
+		case strings.Contains(string(body), "slow"):
+			select {
+			case <-r.Context().Done():
+			case <-answer:
+			}
+		default:
+			got <- string(body)
+		}
+	}))
+	defer srv.Close()
+
+	send := startPoster(t, srv.URL, "max-retries: 1000, retries-interval: 100")
+	send("message/private/friend", "user_id", 10001, "slow", 1)
+	receive(t, refused)
+	time.Sleep(50 * time.Millisecond) // for the client to notice
+	send("message/private/friend", "user_id", 10001, "slow", 2)
+	third := send("message/private/friend", "user_id", 10001, "n", 3)
+	up.Store(true)
+	fourth := send("message/private/friend", "user_id", 10001, "n", 4)
+
+	// Each slow one is given up once, after 5 s, and repeated from then on.
+	require.Eventually(t, func() bool { return len(got) == 2 }, 20*time.Second, 10*time.Millisecond)
+	require.Equal(t, third, receive(t, got))
+	require.Equal(t, fourth, receive(t, got))
+	close(answer)
+	require.Eventually(t, func() bool { return len(eventFiles(t)) == 0 }, 5*time.Second, time.Millisecond)
+}

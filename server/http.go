@@ -522,9 +522,10 @@ func (c *HTTPClient) tryPrivate(ev *event) bool {
 	}
 	if os.IsTimeout(err) {
 		// The server has the event and is slow to answer, no other waits for it.
+		// Its repeats skip the queue, whose events have not been tried yet.
 		time.AfterFunc(c.interval(), func() {
 			ev.retries++
-			c.postPrivate(ev)
+			c.tryPrivate(ev)
 		})
 		return true
 	}
