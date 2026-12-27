@@ -59,8 +59,15 @@ func newClient(t time.Duration) *http.Client {
 // ErrOverSize 响应主体过大时返回此错误
 var ErrOverSize = errors.New("oversize")
 
-// UserAgent HTTP请求时使用的UA
-const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36 Edg/87.0.664.66"
+// browserHeaders is what Chrome on an Android phone sends with every request, the sec-ch-ua ones over https only.
+// The QQ plugin has the same values in its Utils.py. The names in sec-ch-ua and their order go with the version.
+var browserHeaders = map[string]string{
+	"User-Agent":         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Mobile Safari/537.36",
+	"Accept-Language":    "zh-CN,zh;q=0.9",
+	"sec-ch-ua":          `"Chromium";v="160", "Google Chrome";v="160", "Not)A;Brand";v="99"`,
+	"sec-ch-ua-mobile":   "?1",
+	"sec-ch-ua-platform": `"Android"`,
+}
 
 // WithTimeout get a download instance with timeout t
 func (r Request) WithTimeout(t time.Duration) *Request {
@@ -112,9 +119,13 @@ func (r Request) do() (*http.Response, error) {
 		return nil, err
 	}
 
-	req.Header["User-Agent"] = []string{UserAgent}
 	for k, v := range r.Header {
 		req.Header.Set(k, v)
+	}
+	for k, v := range browserHeaders {
+		if req.Header.Values(k) == nil && (req.URL.Scheme == "https" || !strings.HasPrefix(k, "sec-")) {
+			req.Header[k] = []string{v} // not Set, which would write Sec-Ch-Ua
+		}
 	}
 
 	return r.client().Do(req)
