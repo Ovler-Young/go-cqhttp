@@ -1,13 +1,27 @@
 package gocq
 
 import (
+	"context"
+	"crypto/md5"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/Ovler-Young/MiraiGo/binary"
+	"github.com/Ovler-Young/MiraiGo/binary/jce"
+	"github.com/Ovler-Young/MiraiGo/client"
+	"github.com/Ovler-Young/MiraiGo/utils"
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Ovler-Young/go-cqhttp/internal/base"
 )
 
 func TestRemoveOldFiles(t *testing.T) {
@@ -41,4 +55,165 @@ func TestRemoveOldFiles(t *testing.T) {
 
 	removeOldFiles(filepath.Join(dir, "missing"), 0)
 	require.Empty(t, logs.AllEntries())
+}
+
+func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(t.TempDir()))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	web, qqWeb, resolver := http.DefaultTransport, utils.Client.Transport, net.DefaultResolver
+	http.DefaultTransport, utils.Client.Transport = noNetwork{}, noNetwork{}
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("no network")
+	}}
+	cli = newClient()
+	t.Cleanup(func() {
+		cli.Disconnect()
+		cli, base.AccountToken = nil, nil
+		http.DefaultTransport, utils.Client.Transport, net.DefaultResolver = web, qqWeb, resolver
+		require.NoError(t, l.Close())
+		require.NoError(t, os.Chdir(wd))
+	})
+	cli.UseDevice(client.GenRandomDevice())
+	cli.SetCustomServer([]netip.AddrPort{netip.MustParseAddrPort(l.Addr().String())})
+
+	d2 := func(token []byte) string {
+		r := binary.NewReader(token)
+		r.ReadInt64() // uin
+		return string(r.ReadBytesShort())
+	}
+	saved := make(chan string, 1) // when the client registers
+	go serveQQ(l, func() {
+		file, _ := os.ReadFile("session.token")
+		saved <- d2(file) + " in the file, " + d2(base.AccountToken) + " for a reconnect"
+	})
+	require.NoError(t, cli.TokenLogin(binary.NewWriterF(func(w *binary.Writer) {
+		w.WriteUInt64(10000)
+		for _, field := range [][]byte{[]byte("D2-0"), d2Key(0), []byte("TGT-0"), nil, nil, nil, ticketKey, nil, nil} {
+			w.WriteBytesShort(field)
+		}
+	})))
+	<-saved
+	saveToken()
+
+	_, err = cli.RenewLogin()
+	require.NoError(t, err)
+	require.Equal(t, "D2-2 in the file, D2-2 for a reconnect", <-saved)
+
+	file, err := os.ReadFile("session.token")
+	require.NoError(t, err)
+	require.Equal(t, base.AccountToken, file)
+	require.NoError(t, os.Mkdir("session.token.tmp", 0o755)) // so that the next write fails
+	logs := test.NewGlobal()
+	_, err = cli.RenewLogin()
+	require.NoError(t, err)
+	require.Equal(t, "D2-2 in the file, D2-3 for a reconnect", <-saved)
+	left, err := os.ReadFile("session.token")
+	require.NoError(t, err)
+	require.Equal(t, file, left)
+	require.Equal(t, logrus.ErrorLevel, logs.LastEntry().Level)
+}
+
+type noNetwork struct{}
+
+func (noNetwork) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("no network")
+}
+
+var ticketKey = []byte("KEY-OF-A-TICKET-")
+
+// d2Key is the key of the login that consists of "TGT-<number>" and "D2-<number>".
+func d2Key(number int) []byte { return []byte(fmt.Sprintf("KEY-%012d", number)) }
+
+// serveQQ plays QQ for one client with login 0. Each key exchange gives the next login.
+// A registration is answered after registering has returned.
+func serveQQ(l net.Listener, registering func()) {
+	login, session := 0, d2Key(0)
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		for r := binary.NewNetworkReader(conn); ; {
+			size, err := r.ReadInt32()
+			if err != nil {
+				break
+			}
+			data, err := r.ReadBytes(int(size) - 4)
+			if err != nil {
+				break
+			}
+			packet, key, seq := binary.NewReader(data), session, int32(0)
+			withLogin, encryption := packet.ReadInt32() == 10, packet.ReadByte()
+			if withLogin {
+				packet.ReadInt32Bytes() // D2
+				key = d2Key(login)
+			} else {
+				seq = packet.ReadInt32()
+			}
+			if encryption == 2 {
+				key = make([]byte, 16)
+			}
+			packet.ReadByte()
+			packet.ReadString() // uin
+			packet = binary.NewReader(binary.NewTeaCipher(key).Decrypt(packet.ReadAvailable()))
+			packet.ReadInt32()
+			if withLogin {
+				seq = packet.ReadInt32()
+				packet.ReadBytes(20)
+				packet.ReadInt32Bytes() // TGT
+			}
+			command := packet.ReadString()
+			answer := []byte("no") // the client goes on without what it has asked for
+			switch command {
+			case "wtlogin.exchange_emp":
+				old := md5.Sum(d2Key(login))
+				login++
+				keys := binary.NewWriterF(func(w *binary.Writer) {
+					w.WriteUInt16(0)
+					w.WriteUInt16(0x10a)
+					w.WriteStringShort(fmt.Sprintf("TGT-%d", login))
+					w.WriteUInt16(0x143)
+					w.WriteStringShort(fmt.Sprintf("D2-%d", login))
+					w.WriteUInt16(0x305)
+					w.WriteBytesShort(d2Key(login))
+				})
+				answer = binary.NewWriterF(func(w *binary.Writer) {
+					w.Write([]byte{2, 13: 0, 14: 3, 15: 0})
+					w.EncryptAndWrite(ticketKey, binary.NewWriterF(func(w *binary.Writer) {
+						w.Write([]byte{0, 11, 0, 0, 0, 0x01, 0x19})
+						w.WriteBytesShort(binary.NewTeaCipher(old[:]).Encrypt(keys))
+					}))
+					w.WriteByte(3)
+				})
+			case "StatSvc.register":
+				registering()
+				session = key
+				answer = (&jce.RequestPacket{SBuffer: (&jce.RequestDataVersion2{Map: map[string]map[string][]byte{
+					"SvcRespRegister": {"QQService.SvcRespRegister": {0x0A, 0xFC, 19, 0x0B}},
+				}}).ToBytes()}).ToBytes()
+			}
+			head := binary.NewWriterF(func(w *binary.Writer) {
+				w.WriteUInt32(uint32(seq))
+				w.WriteUInt32(0)
+				w.WriteString("")
+				w.WriteString(command)
+				w.WriteString("")
+				w.WriteUInt32(0)
+			})
+			reply := binary.NewWriterF(func(w *binary.Writer) {
+				w.WriteUInt32(11)
+				w.WriteByte(encryption)
+				w.WriteByte(0)
+				w.WriteString("10000")
+				w.EncryptAndWrite(key, binary.NewWriterF(func(w *binary.Writer) {
+					w.WriteString(string(head))
+					w.WriteString(string(answer))
+				}))
+			})
+			_, _ = conn.Write(binary.NewWriterF(func(w *binary.Writer) { w.WriteString(string(reply)) }))
+		}
+	}
 }
