@@ -1804,8 +1804,8 @@ func (bot *CQBot) CQGetGroupMessageHistory(groupID int64, seq int64) global.MSG 
 		return Failed(100, "MESSAGES_API_ERROR", err.Error())
 	}
 	source := message.Source{
-		SourceType: message.SourcePrivate,
-		PrimaryID:  0,
+		SourceType: message.SourceGroup,
+		PrimaryID:  groupID,
 	}
 	ms := make([]*event, 0, len(msg))
 	for _, m := range msg {
