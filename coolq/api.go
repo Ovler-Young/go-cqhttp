@@ -2055,6 +2055,17 @@ func (bot *CQBot) CQGetQzoneFeeds(attachInfo string) global.MSG {
 	return OK(json.RawMessage(body))
 }
 
+// CQRenewQzoneKey 扩展API-立即更新 QQ 空间的登录凭据, 只返回其是否改变
+//
+// @route(renew_qzone_key)
+func (bot *CQBot) CQRenewQzoneKey() global.MSG {
+	changed, err := bot.Client.RenewLogin()
+	if err != nil { // 已由 Client 记入日志
+		return Failed(100, "RENEW_QZONE_KEY_ERROR", err.Error())
+	}
+	return OK(global.MSG{"changed": changed})
+}
+
 // CQGetGroupAlbumUpload 扩展API-获取群相册一次上传的图片和视频
 //
 // @route(get_group_album_upload)
