@@ -2,11 +2,13 @@
 package gocq
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"os"
 	"path"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/Ovler-Young/MiraiGo/binary"
 	"github.com/Ovler-Young/MiraiGo/client"
+	"github.com/Ovler-Young/MiraiGo/utils"
 	"github.com/Ovler-Young/MiraiGo/wrapper"
 	para "github.com/fumiama/go-hide-param"
 	rotatelogs "github.com/lestrrat-go/file-rotatelogs"
@@ -169,8 +172,7 @@ func LoginInteract() {
 		}
 	}
 
-	// A process that was killed leaves its code behind.
-	_ = os.Remove("qrcode.png")
+	endLogin() // a process that was killed leaves its code behind
 	if (base.Account.Uin == 0 || (base.Account.Password == "" && !base.Account.Encrypt)) && !global.PathExists("session.token") {
 		log.Warn("账号密码未配置, 将使用二维码登录.")
 		if !base.FastStart {
@@ -274,7 +276,9 @@ func LoginInteract() {
 	}
 	log.Info("开始尝试登录并同步消息...")
 	log.Infof("使用协议: %s", device.Protocol.Version())
-	cli = newClient()
+	// Every new client asks for a key and the server list through these two. All other requests are short too.
+	http.DefaultClient.Timeout, utils.Client.Timeout = 30*time.Second, 30*time.Second
+	cli = newBotClient()
 	cli.UseDevice(device)
 	isQRCodeLogin := (base.Account.Uin == 0 || len(base.Account.Password) == 0) && !base.Account.Encrypt
 	isTokenLogin := false
@@ -325,7 +329,7 @@ func LoginInteract() {
 				time.Sleep(time.Second)
 				cli.Disconnect()
 				cli.Release()
-				cli = newClient()
+				cli = newBotClient()
 				cli.UseDevice(device)
 			} else {
 				isTokenLogin = true
@@ -370,13 +374,15 @@ func LoginInteract() {
 				log.Fatalf("登录时发生致命错误: %v", err)
 			}
 		} else {
-			if err := qrcodeLogin(); err != nil {
+			token := codeLogin("QQ 需要登录。请用手机 QQ 扫码。", newLoginClient, func() bool { return true }, time.Sleep)
+			storeToken(func() []byte { return token })
+			if err := cli.TokenLogin(token); err != nil { // the next start tries the token again
 				log.Fatalf("登录时发生致命错误: %v", err)
 			}
+			endLogin()
 		}
 	}
 	var times uint = 1 // 重试次数
-	var reLoginLock sync.Mutex
 	cli.DisconnectedEvent.Subscribe(func(_ *client.QQClient, e *client.ClientDisconnectedEvent) {
 		reLoginLock.Lock()
 		defer reLoginLock.Unlock()
@@ -408,12 +414,8 @@ func LoginInteract() {
 				break
 			}
 			log.Warnf("尝试重连...")
-			tokenLock.Lock()
-			token := base.AccountToken
-			tokenLock.Unlock()
-			err := cli.TokenLogin(token)
+			err := tokenLogin()
 			if err == nil {
-				saveToken()
 				return
 			}
 			log.Warnf("快速重连失败: %v", err)
@@ -445,8 +447,69 @@ func LoginInteract() {
 	cli.SetOnlineStatus(allowStatus[base.Account.Status])
 	bot.Start()
 	servers.Run(bot)
+	if isQRCodeLogin {
+		go renewRefusedZone()
+	}
 	log.Info("资源初始化完成, 开始处理信息.")
 	log.Info("アトリは、高性能ですから!")
+}
+
+var reLoginLock sync.Mutex // held while cli logs in again
+
+// renewRefusedZone gets a new login from the user whenever QQ Zone refuses the present one for good. cli stays online
+// until the scan and then goes on with the new login.
+func renewRefusedZone() {
+	for ; ; time.Sleep(5 * time.Second) {
+		if !cli.ZoneRefused() {
+			continue
+		}
+		token := codeLogin("QQ 空间要求重新登录。请用手机 QQ 扫码，之后会自动继续读取。QQ 消息照常收发。", newLoginClient, cli.ZoneRefused, time.Sleep)
+		if token != nil {
+			if err := switchLogin(token); err != nil {
+				log.Fatalf("使用新的登录重连失败: %v", err) // the next start logs in with it
+			}
+			log.Info("已换用新的登录.")
+		}
+		endLogin()
+	}
+}
+
+// switchLogin lets cli go on with the token of a login that the user has just scanned.
+func switchLogin(token []byte) error {
+	// Saved before waiting: if cli is logging in again right now, that and the next start need the new token.
+	storeToken(func() []byte {
+		scannedToken = token
+		return token
+	})
+	reLoginLock.Lock()
+	defer reLoginLock.Unlock()
+	tokenLock.Lock()
+	taken := scannedToken == nil
+	tokenLock.Unlock()
+	if taken {
+		return nil
+	}
+	bot.HoldPrivateMessages()
+	defer func() { go bot.ReleasePrivateMessages() }()
+	cli.Disconnect()
+	return tokenLogin()
+}
+
+// tokenLogin logs cli in with the saved token and saves the keys it gets for it.
+func tokenLogin() error {
+	tokenLock.Lock()
+	token := base.AccountToken
+	tokenLock.Unlock()
+	if err := cli.TokenLogin(token); err != nil {
+		return err
+	}
+	tokenLock.Lock()
+	if bytes.Equal(token, scannedToken) {
+		scannedToken = nil
+	}
+	tokenLock.Unlock()
+	saveToken()
+	return nil
 }
 
 // WaitSignal 在新线程检查更新和网络并等待信号, 必须在 InitBase, PrepareData, LoginInteract 之后执行
@@ -495,23 +558,36 @@ func PasswordHashDecrypt(encryptedPasswordHash string, key []byte) ([]byte, erro
 
 var bot *coolq.CQBot // the bot of cli
 
-var tokenLock sync.Mutex // for base.AccountToken and session.token
+var tokenLock sync.Mutex // for base.AccountToken, session.token and scannedToken
 
-// saveToken keeps the login for the next reconnect and the next start.
+var scannedToken []byte // of a new login that cli has not taken yet, nil if there is none
+
+// saveToken keeps the login of cli for the next reconnect and the next start, unless a newer one waits there.
 func saveToken() {
+	storeToken(func() []byte {
+		if scannedToken != nil {
+			return scannedToken
+		}
+		return cli.GenToken()
+	})
+}
+
+func storeToken(token func() []byte) {
 	tokenLock.Lock()
 	defer tokenLock.Unlock()
-	base.AccountToken = cli.GenToken()
-	// If this fails, the file from before is still whole.
-	const file = "session.token.tmp"
-	err := os.WriteFile(file, base.AccountToken, 0o600)
-	if err == nil {
-		err = os.Rename(file, "session.token")
-	}
-	if err != nil {
+	base.AccountToken = token()
+	if err := replaceFile("session.token", base.AccountToken); err != nil {
 		log.Errorf("保存登录会话到 session.token 时出现错误: %v", err)
-		_ = os.Remove(file)
 	}
+}
+
+// newBotClient makes the client that the bot runs on.
+func newBotClient() *client.QQClient {
+	c := newClient()
+	// QQ may refuse the login from before, so the new one is saved before the client goes on with it.
+	c.LoginRenewedEvent.Subscribe(func(*client.QQClient, *client.LoginRenewedEvent) { saveToken() })
+	bot = coolq.NewQQBot(c) // messages can arrive from the login on
+	return c
 }
 
 func newClient() *client.QQClient {
@@ -534,9 +610,6 @@ func newClient() *client.QQClient {
 		log.Infof("读取到 %v 个自定义地址.", len(addr))
 	}
 	c.SetLogger(protocolLogger{})
-	// QQ may refuse the login from before, so the new one is saved before the client goes on with it.
-	c.LoginRenewedEvent.Subscribe(func(*client.QQClient, *client.LoginRenewedEvent) { saveToken() })
-	bot = coolq.NewQQBot(c) // messages can arrive from the login on
 	return c
 }
 

@@ -1,15 +1,18 @@
 package gocq
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,10 +60,10 @@ func TestRemoveOldFiles(t *testing.T) {
 	require.Empty(t, logs.AllEntries())
 }
 
-func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
-	wd, err := os.Getwd()
-	require.NoError(t, err)
-	require.NoError(t, os.Chdir(t.TempDir()))
+// loggedIn makes cli a client that has just logged in with serveQQ. saved tells for each registration which login was
+// saved before it.
+func loggedIn(t *testing.T) (saved chan string) {
+	inTempDir(t)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	web, qqWeb, resolver := http.DefaultTransport, utils.Client.Transport, net.DefaultResolver
@@ -68,13 +71,12 @@ func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("no network")
 	}}
-	cli = newClient()
+	cli = newBotClient()
 	t.Cleanup(func() {
 		cli.Disconnect()
 		cli, base.AccountToken = nil, nil
 		http.DefaultTransport, utils.Client.Transport, net.DefaultResolver = web, qqWeb, resolver
 		require.NoError(t, l.Close())
-		require.NoError(t, os.Chdir(wd))
 	})
 	cli.UseDevice(client.GenRandomDevice())
 	cli.SetCustomServer([]netip.AddrPort{netip.MustParseAddrPort(l.Addr().String())})
@@ -84,7 +86,7 @@ func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
 		r.ReadInt64() // uin
 		return string(r.ReadBytesShort())
 	}
-	saved := make(chan string, 1) // when the client registers
+	saved = make(chan string, 1) // when the client registers
 	go serveQQ(l, func() {
 		file, _ := os.ReadFile("session.token")
 		saved <- d2(file) + " in the file, " + d2(base.AccountToken) + " for a reconnect"
@@ -97,8 +99,13 @@ func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
 	})))
 	<-saved
 	saveToken()
+	return saved
+}
 
-	_, err = cli.RenewLogin()
+func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
+	saved := loggedIn(t)
+
+	_, err := cli.RenewLogin()
 	require.NoError(t, err)
 	require.Equal(t, "D2-2 in the file, D2-2 for a reconnect", <-saved)
 
@@ -114,6 +121,93 @@ func TestRenewedLoginIsSavedBeforeRegistering(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, file, left)
 	require.Equal(t, logrus.ErrorLevel, logs.LastEntry().Level)
+}
+
+// Zone does not take the login any more, not even with its keys renewed. The client goes on with the token of a new one.
+func TestNewLoginAfterZoneHasRefused(t *testing.T) {
+	saved := loggedIn(t)
+	utils.Client.Transport = zone(func(cookie string) string {
+		if strings.Contains(cookie, "p_skey=P-3;") {
+			return `{"code":0}`
+		}
+		return `{"code":-3000}`
+	})
+	feed, err := cli.GetQzoneFeeds("")
+	require.NoError(t, err)
+	require.Contains(t, string(feed), "-3000")
+	<-saved
+	require.True(t, cli.ZoneRefused())
+	require.True(t, cli.Online.Load(), "QQ goes on until the scan")
+
+	require.NoError(t, switchLogin(cli.GenToken()))
+	require.Equal(t, "D2-2 in the file, D2-2 for a reconnect", <-saved)
+	require.True(t, cli.Online.Load())
+	require.False(t, cli.ZoneRefused())
+	file, err := os.ReadFile("session.token")
+	require.NoError(t, err)
+	require.Contains(t, string(file), "D2-3")
+	feed, err = cli.GetQzoneFeeds("")
+	require.NoError(t, err)
+	require.Equal(t, `{"code":0}`, string(feed))
+}
+
+// The user scans while cli, whose connection is down, logs in again with the login from before.
+func TestScanDuringAReconnect(t *testing.T) {
+	for _, first := range []string{"old", "scanned"} { // the login that the reconnect uses
+		t.Run(first, func(t *testing.T) {
+			saved := loggedIn(t)
+			old := cli.GenToken()
+			scanned := bytes.Replace(old, []byte("D2-1"), []byte("D2-S"), 1)
+			if first == "old" { // QQ gives the next key in that login
+				scanned = bytes.Replace(scanned, d2Key(1), d2Key(2), 1)
+			}
+			requireSaved := func(d2 string) {
+				t.Helper()
+				file, err := os.ReadFile("session.token")
+				require.NoError(t, err)
+				require.Contains(t, string(file), d2)
+				tokenLock.Lock()
+				defer tokenLock.Unlock()
+				require.Equal(t, file, base.AccountToken)
+			}
+
+			reLoginLock.Lock()
+			cli.Disconnect()
+			switched := make(chan error, 1)
+			go func() { switched <- switchLogin(scanned) }()
+			require.Eventually(t, func() bool {
+				file, _ := os.ReadFile("session.token")
+				return bytes.Equal(file, scanned)
+			}, 5*time.Second, 10*time.Millisecond, "the scanned login is not saved while cli logs in again")
+
+			if first == "old" { // it had read the token before the scan
+				require.NoError(t, cli.TokenLogin(old))
+				<-saved
+				saveToken()
+				requireSaved("D2-S")
+			} else {
+				require.NoError(t, tokenLogin())
+				<-saved
+				requireSaved("D2-2")
+			}
+			reLoginLock.Unlock()
+			require.NoError(t, <-switched)
+			require.True(t, cli.Online.Load())
+			if first == "old" {
+				require.Equal(t, "D2-S in the file, D2-S for a reconnect", <-saved)
+				requireSaved("D2-3")
+			} else {
+				require.Empty(t, saved, "cli logs in once with the scanned login")
+				requireSaved("D2-2")
+			}
+		})
+	}
+}
+
+type zone func(cookie string) string
+
+func (z zone) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(z(req.Header.Get("Cookie"))))}, nil
 }
 
 type noNetwork struct{}
@@ -179,6 +273,13 @@ func serveQQ(l net.Listener, registering func()) {
 					w.WriteStringShort(fmt.Sprintf("D2-%d", login))
 					w.WriteUInt16(0x305)
 					w.WriteBytesShort(d2Key(login))
+					w.WriteUInt16(0x512)
+					w.WriteBytesShort(binary.NewWriterF(func(w *binary.Writer) {
+						w.WriteUInt16(1)
+						w.WriteStringShort("qzone.qq.com")
+						w.WriteStringShort(fmt.Sprintf("P-%d", login))
+						w.WriteStringShort("")
+					}))
 				})
 				answer = binary.NewWriterF(func(w *binary.Writer) {
 					w.Write([]byte{2, 13: 0, 14: 3, 15: 0})
