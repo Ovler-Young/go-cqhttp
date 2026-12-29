@@ -56,6 +56,8 @@ github.com/Ovler-Young/MiraiGo v0.0.0-20261228223936-11a692d692ca h1:DYnGSCXzXM8
 github.com/Ovler-Young/MiraiGo v0.0.0-20261228223936-11a692d692ca/go.mod h1:t+iY3u93yHizE3vy0a0o5XeQ2w8r1+OjgtqKe15F49E=
 github.com/Ovler-Young/MiraiGo v0.0.0-20261228232206-5379a10340aa h1:0ETL6JFz/3Br6+epvuARDume7RnTMP9mMsu/5g2uxy4=
 github.com/Ovler-Young/MiraiGo v0.0.0-20261228232206-5379a10340aa/go.mod h1:t+iY3u93yHizE3vy0a0o5XeQ2w8r1+OjgtqKe15F49E=
+github.com/Ovler-Young/MiraiGo v0.0.0-20261229060746-3f4992bab2a4 h1:f8Kth8mkjzC08RwB8saDdy+ERwaop33Ijpp215BnwSk=
+github.com/Ovler-Young/MiraiGo v0.0.0-20261229060746-3f4992bab2a4/go.mod h1:t+iY3u93yHizE3vy0a0o5XeQ2w8r1+OjgtqKe15F49E=
 github.com/RomiChan/protobuf v0.1.1-0.20230204044148-2ed269a2e54d h1:/Xuj3fIiMY2ls1TwvPKmaqQrtJsPY+c9s+0lOScVHd8=
 github.com/RomiChan/protobuf v0.1.1-0.20230204044148-2ed269a2e54d/go.mod h1:2Ie+hdBFQpQFDHfeklgxoFmQRCE7O+KwFpISeXq7OwA=
 github.com/RomiChan/syncx v0.0.0-20221202055724-5f842c53020e h1:wR3MXQ3VbUlPKOOUwLOYgh/QaJThBTYtsl673O3lqSA=
@@ -265,3 +267,5 @@ modernc.org/tcl v1.15.0 h1:oY+JeD11qVVSgVvodMJsu7Edf8tr5E/7tuhF5cNYz34=
 modernc.org/token v1.0.1 h1:A3qvTqOwexpfZZeyI0FeGPDlSWX5pjZu9hF4lU+EKWg=
 modernc.org/token v1.0.1/go.mod h1:UGzOrNV1mAFSEB63lOFHIpNRUVMvYTc6yu1SMY/XTDM=
 modernc.org/z v1.7.0 h1:xkDw/KepgEjeizO2sNco+hqYkU12taxQFqPEmgm1GWE=
+rsc.io/qr v0.2.0 h1:6vBLea5/NRMVTz8V66gipeLycZMl/+UlFmk8DvqQ6WY=
+rsc.io/qr v0.2.0/go.mod h1:IF+uZjkb9fqyeF/4tlBoynqmQxUoPfWEKh921coOuXs=
