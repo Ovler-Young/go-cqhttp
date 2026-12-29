@@ -300,10 +300,6 @@ func LoginInteract() {
 		log.Infof("从文件 %s 读取协议版本 %v.", versionFile, cli.Device().Protocol.Version())
 	}
 
-	saveToken := func() {
-		base.AccountToken = cli.GenToken()
-		_ = os.WriteFile("session.token", base.AccountToken, 0o644)
-	}
 	if global.PathExists("session.token") {
 		token, err := os.ReadFile("session.token")
 		if err == nil {
@@ -412,7 +408,10 @@ func LoginInteract() {
 				break
 			}
 			log.Warnf("尝试重连...")
-			err := cli.TokenLogin(base.AccountToken)
+			tokenLock.Lock()
+			token := base.AccountToken
+			tokenLock.Unlock()
+			err := cli.TokenLogin(token)
 			if err == nil {
 				saveToken()
 				return
@@ -496,6 +495,25 @@ func PasswordHashDecrypt(encryptedPasswordHash string, key []byte) ([]byte, erro
 
 var bot *coolq.CQBot // the bot of cli
 
+var tokenLock sync.Mutex // for base.AccountToken and session.token
+
+// saveToken keeps the login for the next reconnect and the next start.
+func saveToken() {
+	tokenLock.Lock()
+	defer tokenLock.Unlock()
+	base.AccountToken = cli.GenToken()
+	// If this fails, the file from before is still whole.
+	const file = "session.token.tmp"
+	err := os.WriteFile(file, base.AccountToken, 0o600)
+	if err == nil {
+		err = os.Rename(file, "session.token")
+	}
+	if err != nil {
+		log.Errorf("保存登录会话到 session.token 时出现错误: %v", err)
+		_ = os.Remove(file)
+	}
+}
+
 func newClient() *client.QQClient {
 	c := client.NewClientEmpty()
 	c.UseFragmentMessage = base.ForceFragmented
@@ -516,6 +534,8 @@ func newClient() *client.QQClient {
 		log.Infof("读取到 %v 个自定义地址.", len(addr))
 	}
 	c.SetLogger(protocolLogger{})
+	// QQ may refuse the login from before, so the new one is saved before the client goes on with it.
+	c.LoginRenewedEvent.Subscribe(func(*client.QQClient, *client.LoginRenewedEvent) { saveToken() })
 	bot = coolq.NewQQBot(c) // messages can arrive from the login on
 	return c
 }

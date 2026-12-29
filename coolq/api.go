@@ -1804,8 +1804,8 @@ func (bot *CQBot) CQGetGroupMessageHistory(groupID int64, seq int64) global.MSG 
 		return Failed(100, "MESSAGES_API_ERROR", err.Error())
 	}
 	source := message.Source{
-		SourceType: message.SourcePrivate,
-		PrimaryID:  0,
+		SourceType: message.SourceGroup,
+		PrimaryID:  groupID,
 	}
 	ms := make([]*event, 0, len(msg))
 	for _, m := range msg {
@@ -2053,6 +2053,17 @@ func (bot *CQBot) CQGetQzoneFeeds(attachInfo string) global.MSG {
 		return Failed(100, "GET_QZONE_FEEDS_ERROR", "QQ 空间动态返回了非 JSON 内容")
 	}
 	return OK(json.RawMessage(body))
+}
+
+// CQRenewQzoneKey 扩展API-立即更新 QQ 空间的登录凭据, 只返回其是否改变
+//
+// @route(renew_qzone_key)
+func (bot *CQBot) CQRenewQzoneKey() global.MSG {
+	changed, err := bot.Client.RenewLogin()
+	if err != nil { // 已由 Client 记入日志
+		return Failed(100, "RENEW_QZONE_KEY_ERROR", err.Error())
+	}
+	return OK(global.MSG{"changed": changed})
 }
 
 // CQGetGroupAlbumUpload 扩展API-获取群相册一次上传的图片和视频
