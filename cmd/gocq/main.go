@@ -2,6 +2,7 @@
 package gocq
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/md5"
 	"crypto/sha1"
@@ -413,12 +414,8 @@ func LoginInteract() {
 				break
 			}
 			log.Warnf("尝试重连...")
-			tokenLock.Lock()
-			token := base.AccountToken
-			tokenLock.Unlock()
-			err := cli.TokenLogin(token)
+			err := tokenLogin()
 			if err == nil {
-				saveToken()
 				return
 			}
 			log.Warnf("快速重连失败: %v", err)
@@ -477,17 +474,40 @@ func renewRefusedZone() {
 	}
 }
 
-// switchLogin lets cli go on with the token of another login.
+// switchLogin lets cli go on with the token of a login that the user has just scanned.
 func switchLogin(token []byte) error {
+	// Saved before waiting: if cli is logging in again right now, that and the next start need the new token.
+	storeToken(func() []byte {
+		scannedToken = token
+		return token
+	})
 	reLoginLock.Lock()
 	defer reLoginLock.Unlock()
+	tokenLock.Lock()
+	taken := scannedToken == nil
+	tokenLock.Unlock()
+	if taken {
+		return nil
+	}
 	bot.HoldPrivateMessages()
 	defer func() { go bot.ReleasePrivateMessages() }()
 	cli.Disconnect()
-	storeToken(func() []byte { return token })
+	return tokenLogin()
+}
+
+// tokenLogin logs cli in with the saved token and saves the keys it gets for it.
+func tokenLogin() error {
+	tokenLock.Lock()
+	token := base.AccountToken
+	tokenLock.Unlock()
 	if err := cli.TokenLogin(token); err != nil {
 		return err
 	}
+	tokenLock.Lock()
+	if bytes.Equal(token, scannedToken) {
+		scannedToken = nil
+	}
+	tokenLock.Unlock()
 	saveToken()
 	return nil
 }
@@ -538,11 +558,18 @@ func PasswordHashDecrypt(encryptedPasswordHash string, key []byte) ([]byte, erro
 
 var bot *coolq.CQBot // the bot of cli
 
-var tokenLock sync.Mutex // for base.AccountToken and session.token
+var tokenLock sync.Mutex // for base.AccountToken, session.token and scannedToken
 
-// saveToken keeps the login for the next reconnect and the next start.
+var scannedToken []byte // of a new login that cli has not taken yet, nil if there is none
+
+// saveToken keeps the login of cli for the next reconnect and the next start, unless a newer one waits there.
 func saveToken() {
-	storeToken(cli.GenToken)
+	storeToken(func() []byte {
+		if scannedToken != nil {
+			return scannedToken
+		}
+		return cli.GenToken()
+	})
 }
 
 func storeToken(token func() []byte) {

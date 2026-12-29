@@ -1,6 +1,7 @@
 package gocq
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"errors"
@@ -148,6 +149,59 @@ func TestNewLoginAfterZoneHasRefused(t *testing.T) {
 	feed, err = cli.GetQzoneFeeds("")
 	require.NoError(t, err)
 	require.Equal(t, `{"code":0}`, string(feed))
+}
+
+// The user scans while cli, whose connection is down, logs in again with the login from before.
+func TestScanDuringAReconnect(t *testing.T) {
+	for _, first := range []string{"old", "scanned"} { // the login that the reconnect uses
+		t.Run(first, func(t *testing.T) {
+			saved := loggedIn(t)
+			old := cli.GenToken()
+			scanned := bytes.Replace(old, []byte("D2-1"), []byte("D2-S"), 1)
+			if first == "old" { // QQ gives the next key in that login
+				scanned = bytes.Replace(scanned, d2Key(1), d2Key(2), 1)
+			}
+			requireSaved := func(d2 string) {
+				t.Helper()
+				file, err := os.ReadFile("session.token")
+				require.NoError(t, err)
+				require.Contains(t, string(file), d2)
+				tokenLock.Lock()
+				defer tokenLock.Unlock()
+				require.Equal(t, file, base.AccountToken)
+			}
+
+			reLoginLock.Lock()
+			cli.Disconnect()
+			switched := make(chan error, 1)
+			go func() { switched <- switchLogin(scanned) }()
+			require.Eventually(t, func() bool {
+				file, _ := os.ReadFile("session.token")
+				return bytes.Equal(file, scanned)
+			}, 5*time.Second, 10*time.Millisecond, "the scanned login is not saved while cli logs in again")
+
+			if first == "old" { // it had read the token before the scan
+				require.NoError(t, cli.TokenLogin(old))
+				<-saved
+				saveToken()
+				requireSaved("D2-S")
+			} else {
+				require.NoError(t, tokenLogin())
+				<-saved
+				requireSaved("D2-2")
+			}
+			reLoginLock.Unlock()
+			require.NoError(t, <-switched)
+			require.True(t, cli.Online.Load())
+			if first == "old" {
+				require.Equal(t, "D2-S in the file, D2-S for a reconnect", <-saved)
+				requireSaved("D2-3")
+			} else {
+				require.Empty(t, saved, "cli logs in once with the scanned login")
+				requireSaved("D2-2")
+			}
+		})
+	}
 }
 
 type zone func(cookie string) string
