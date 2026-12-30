@@ -868,10 +868,10 @@ func (bot *CQBot) checkMedia(e []message.IMessageElement, sourceID int64) {
 					i.Url = cached
 				}
 			}
-			if i.Flash && sourceID != 0 {
+			if (i.Flash || lacksAddress(i.Url)) && sourceID != 0 && bot.Client.FindGroup(sourceID) != nil {
 				u, err := bot.Client.GetGroupImageDownloadUrl(i.FileId, sourceID, i.Md5)
 				if err != nil {
-					log.Warnf("获取闪照地址时出现错误: %v", err)
+					log.Warnf("获取群 %v 图片地址时出现错误: %v", sourceID, err)
 				} else {
 					i.Url = u
 				}
@@ -883,6 +883,12 @@ func (bot *CQBot) checkMedia(e []message.IMessageElement, sourceID int64) {
 				w.WriteString(i.Url)
 			})
 			cache.Image.Insert(i.Md5, data)
+
+		case *message.ForwardElement:
+			// its pictures can only be asked for with this group, see CQGetForwardMessage
+			if sourceID != 0 && bot.Client.FindGroup(sourceID) != nil {
+				bot.forwardGroups.Store(i.ResId, sourceID)
+			}
 
 		case *message.GuildImageElement:
 			data := binary.NewWriterF(func(w *binary.Writer) {
@@ -940,6 +946,12 @@ func (bot *CQBot) checkMedia(e []message.IMessageElement, sourceID int64) {
 func hasNoPath(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Path == "" || u.Path == "/")
+}
+
+// lacksAddress reports whether a received picture came without a download address, or with one on the old picture
+// server only, which often does not have it. "1/0-0-" is what MiraiGo gives a picture uploaded from here.
+func lacksAddress(u string) bool {
+	return hasNoPath(u) || strings.Contains(u, "/gchatpic_new/") && !strings.Contains(u, "/gchatpic_new/1/0-0-")
 }
 
 // cachedImageURL returns the URL stored in the image cache for md5, or "".
