@@ -41,6 +41,7 @@ type CQBot struct {
 	tempSessionCache syncx.Map[int64, *client.TempSessionInfo]
 	nextTokenCache   *utils.Cache[*guildMemberPageToken]
 	seqGaps          *seqGapFiller
+	forwardGroups    syncx.Map[string, int64] // the group a forward was posted in, by its res id
 
 	held      heldMessages
 	firstPush sync.Once

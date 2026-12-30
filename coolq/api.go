@@ -1644,11 +1644,12 @@ func (bot *CQBot) CQGetForwardMessage(resID string) global.MSG {
 		return Failed(100, "MSG_NOT_FOUND", "消息不存在")
 	}
 
+	groupID, _ := bot.forwardGroups.Load(resID) // 0 if it was not posted in a group
 	var transformNodes func(nodes []*message.ForwardNode) []global.MSG
 	transformNodes = func(nodes []*message.ForwardNode) []global.MSG {
 		r := make([]global.MSG, len(nodes))
 		for i, n := range nodes {
-			bot.checkMedia(n.Message, 0)
+			bot.checkMedia(n.Message, groupID)
 			content := ToFormattedMessage(n.Message, message.Source{SourceType: message.SourceGroup})
 			if len(n.Message) == 1 {
 				if forward, ok := n.Message[0].(*message.ForwardMessage); ok {

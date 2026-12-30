@@ -53,6 +53,32 @@ func TestCheckMediaKeepsCachedURLForQuotedImage(t *testing.T) {
 	}
 }
 
+func TestLacksAddress(t *testing.T) {
+	for u, want := range map[string]bool{
+		goodImageURL: false,
+		// pushed and forwarded pictures without an address, and the same picture from history
+		"https://gchat.qpic.cn/gchatpic_new/0/0-0-8FF0CEAC5556C6A5884FA726DEBF2B8D/0?term=2":                                      true,
+		"https://gchat.qpic.cn/gchatpic_new/450185728/737082230-2179200003-D48C68E301834C7CD9CB4D892431846C/0?term=2&is_origin=1": true,
+		// uploaded from here
+		"https://gchat.qpic.cn/gchatpic_new/1/0-0-8FF0CEAC5556C6A5884FA726DEBF2B8D/0?term=2": false,
+	} {
+		if got := lacksAddress(u); got != want {
+			t.Errorf("lacksAddress(%q) = %v, want %v", u, got, want)
+		}
+	}
+}
+
+func TestCheckMediaNotesTheGroupOfAForward(t *testing.T) {
+	const group, friend = 710343465, 10002
+	bot := &CQBot{Client: &client.QQClient{GroupList: []*client.GroupInfo{{Code: group}}}}
+	bot.checkMedia([]message.IMessageElement{&message.ForwardElement{ResId: "in a group"}}, group)
+	bot.checkMedia([]message.IMessageElement{&message.ForwardElement{ResId: "in private"}}, friend)
+	got, _ := bot.forwardGroups.Load("in a group")
+	require.EqualValues(t, group, got)
+	_, ok := bot.forwardGroups.Load("in private")
+	require.False(t, ok)
+}
+
 func TestOfflineFileEventNamesSenderAndRecipient(t *testing.T) {
 	const self, friend = 10001, 10002
 	var got []byte
