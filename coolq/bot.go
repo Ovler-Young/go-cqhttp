@@ -468,13 +468,16 @@ func (bot *CQBot) storeTempGroup(user, group int64) {
 	}
 }
 
-// tempGroup returns a group to reach a user through who is not a friend: the
-// one of their last temporary session, else one that both are in. 0 if none.
+// tempGroup returns the group to reach a user through who is not a friend: the
+// one of their last temporary session. The store has 0 for a session whose group
+// is not known, and then one that both are in is used. 0 if there was no session.
 func (bot *CQBot) tempGroup(user int64) int64 {
-	if row := storedPrivateMessage(&client.OfflinePrivateMessage{Sender: user, Target: user}); row != nil {
-		if g := bot.Client.FindGroup(row.SessionUin); g != nil && g.FindMember(user) != nil {
-			return g.Code
-		}
+	row := storedPrivateMessage(&client.OfflinePrivateMessage{Sender: user, Target: user})
+	if row == nil {
+		return 0
+	}
+	if row.SessionUin != 0 {
+		return row.SessionUin
 	}
 	for _, g := range bot.Client.GroupList {
 		if g.FindMember(user) != nil {
