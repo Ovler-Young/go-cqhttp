@@ -83,6 +83,7 @@ func NewQQBot(cli *client.QQClient) *CQBot {
 	}
 	bot.Client.PrivateMessageEvent.Subscribe(bot.privateMessageEvent)
 	bot.Client.OfflinePrivateMessageEvent.Subscribe(bot.offlinePrivateMessageEvent)
+	bot.Client.TempMessageEvent.Subscribe(bot.tempMessageEvent)
 	if base.ReportSelfMessage {
 		bot.Client.SelfPrivateMessageEvent.Subscribe(bot.privateMessageEvent)
 	}
@@ -98,7 +99,6 @@ func (bot *CQBot) Start() {
 	if base.ReportSelfMessage {
 		bot.Client.SelfGroupMessageEvent.Subscribe(bot.groupMessageEvent)
 	}
-	bot.Client.TempMessageEvent.Subscribe(bot.tempMessageEvent)
 	bot.Client.GuildService.OnGuildChannelMessage(bot.guildChannelMessageEvent)
 	bot.Client.GuildService.OnGuildMessageReactionsUpdated(bot.guildMessageReactionsUpdatedEvent)
 	bot.Client.GuildService.OnGuildMessageRecalled(bot.guildChannelMessageRecalledEvent)
@@ -404,24 +404,10 @@ func (bot *CQBot) SendPrivateMessage(target int64, groupID int64, m *message.Sen
 			log.Errorf("错误: 群员(%v) 不在 群(%v), 无法发起临时会话", target, groupID)
 		default:
 			if session == nil && groupID != 0 {
-				msg := bot.Client.SendGroupTempMessage(groupID, target, m)
-				//lint:ignore SA9003 there is a todo
-				if msg != nil { // nolint
-					// todo(Mrs4s)
-					// id = bot.InsertTempMessage(target, msg)
-				}
+				id = bot.tempSent(target, source)(bot.Client.SendGroupTempMessage(groupID, target, m))
 				break
 			}
-			msg, err := session.SendMessage(m)
-			if err != nil {
-				log.Errorf("发送临时会话消息失败: %v", err)
-				break
-			}
-			//lint:ignore SA9003 there is a todo
-			if msg != nil { // nolint
-				// todo(Mrs4s)
-				// id = bot.InsertTempMessage(target, msg)
-			}
+			id = bot.tempSent(target, source)(session.SendMessage(m))
 		}
 	case unidirectionalFriendExists(): // 单向好友
 		msg := bot.Client.SendPrivateMessage(target, m)
@@ -429,6 +415,11 @@ func (bot *CQBot) SendPrivateMessage(target int64, groupID int64, m *message.Sen
 			id = bot.InsertPrivateMessage(msg, source)
 		}
 	default:
+		// the session is only in memory until the next restart
+		if group := bot.tempGroup(target); group != 0 && base.AllowTempSession {
+			id = bot.tempSent(target, source)(bot.Client.SendGroupTempMessage(group, target, m))
+			break
+		}
 		nickname := "Unknown"
 		if summaryInfo, _ := bot.Client.GetSummaryInfo(target); summaryInfo != nil {
 			nickname = summaryInfo.Nickname
@@ -436,6 +427,61 @@ func (bot *CQBot) SendPrivateMessage(target int64, groupID int64, m *message.Sen
 		log.Errorf("错误: 请先添加 %v(%v) 为好友", nickname, target)
 	}
 	return id
+}
+
+// tempSent records a sent temporary session message and returns its ID, -1 if
+// it was not sent.
+func (bot *CQBot) tempSent(target int64, source message.Source) func(*message.TempMessage, error) int32 {
+	return func(m *message.TempMessage, err error) int32 {
+		if err != nil {
+			log.Errorf("发送临时会话消息失败: %v", err)
+			return -1
+		}
+		return bot.InsertPrivateMessage(tempAsPrivate(m, target), source)
+	}
+}
+
+func tempAsPrivate(m *message.TempMessage, target int64) *message.PrivateMessage {
+	return &message.PrivateMessage{
+		Id:         m.Id,
+		InternalId: m.InternalId,
+		Self:       m.Self,
+		Target:     target,
+		Time:       m.Time,
+		Sender:     m.Sender,
+		Elements:   m.Elements,
+	}
+}
+
+// The row of a user's message number 0 has, as its session, the group of their
+// last temporary session, so that it is known after a restart.
+func (bot *CQBot) storeTempGroup(user, group int64) {
+	err := db.InsertPrivateMessage(&db.StoredPrivateMessage{
+		ID:         encodeMessageID(user, 0),
+		GlobalID:   db.ToGlobalID(user, 0),
+		Attribute:  &db.StoredMessageAttribute{SenderUin: user},
+		SessionUin: group,
+		TargetUin:  user,
+	})
+	if err != nil {
+		log.Warnf("记录聊天数据时出现错误: %v", err)
+	}
+}
+
+// tempGroup returns a group to reach a user through who is not a friend: the
+// one of their last temporary session, else one that both are in. 0 if none.
+func (bot *CQBot) tempGroup(user int64) int64 {
+	if row := storedPrivateMessage(&client.OfflinePrivateMessage{Sender: user, Target: user}); row != nil {
+		if g := bot.Client.FindGroup(row.SessionUin); g != nil && g.FindMember(user) != nil {
+			return g.Code
+		}
+	}
+	for _, g := range bot.Client.GroupList {
+		if g.FindMember(user) != nil {
+			return g.Code
+		}
+	}
+	return 0
 }
 
 // SendGuildChannelMessage 发送频道消息

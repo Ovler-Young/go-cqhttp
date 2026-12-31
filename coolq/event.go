@@ -231,19 +231,25 @@ func (bot *CQBot) offlinePrivateMessageEvent(_ *client.QQClient, m *client.Offli
 		return
 	}
 	deliver := func() bool {
-		bot.held.mu.Lock()
-		bound := bot.held.bound
-		bot.held.mu.Unlock()
-		if int64(m.Time) < bound {
-			log.Warnf("未上报较早的私聊消息: 发送者 %v, 序号 %v, 时间 %v", m.Sender, m.Id, time.Unix(int64(m.Time), 0).Format(time.DateTime))
-			return true
-		}
-		bot.handlePrivateMessage(m.Parse(), true)
-		return false
+		return bot.unlessTooOld(m, func() { bot.handlePrivateMessage(m.Parse(), true, nil) })
 	}
 	if !bot.held.hold(m.Time, m.Id, deliver) {
 		deliver()
 	}
+}
+
+// unlessTooOld reports m, unless it was sent before the newest time that was
+// received when the messages began to be held.
+func (bot *CQBot) unlessTooOld(m *client.OfflinePrivateMessage, report func()) (tooOld bool) {
+	bot.held.mu.Lock()
+	bound := bot.held.bound
+	bot.held.mu.Unlock()
+	if int64(m.Time) < bound {
+		log.Warnf("未上报较早的私聊消息: 发送者 %v, 序号 %v, 时间 %v", m.Sender, m.Id, time.Unix(int64(m.Time), 0).Format(time.DateTime))
+		return true
+	}
+	report()
+	return false
 }
 
 func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMessage) {
@@ -251,16 +257,16 @@ func (bot *CQBot) privateMessageEvent(_ *client.QQClient, m *message.PrivateMess
 		if f := bot.Client.FindFriend(m.Sender.Uin); f != nil { // may have been loaded since
 			m.Sender.Nickname = f.Nickname
 		}
-		bot.handlePrivateMessage(m, true)
+		bot.handlePrivateMessage(m, true, nil)
 		return false
 	}) {
-		bot.handlePrivateMessage(m, false)
+		bot.handlePrivateMessage(m, false, nil)
 	}
 }
 
-// handlePrivateMessage reports a private message. The event of one that waited
-// has the time it was sent.
-func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, caughtUp bool) {
+// handlePrivateMessage reports a private message, of a friend or, with temp, of
+// a temporary session. The event of one that waited has the time it was sent.
+func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, caughtUp bool, temp *client.TempSessionInfo) {
 	bot.checkMedia(m.Elements, m.Sender.Uin)
 	source := message.Source{
 		SourceType: message.SourcePrivate,
@@ -268,8 +274,13 @@ func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, caughtUp bool)
 	}
 	cqm := toStringMessage(m.Elements, source)
 	id := bot.InsertPrivateMessage(m, source)
-	log.Infof("收到好友 %v(%v) 的消息: %v (%v)", m.Sender.DisplayName(), m.Sender.Uin, cqm, id)
 	typ := "message/private/friend"
+	if temp != nil {
+		typ = "message/private/group"
+		log.Infof("收到来自群 %v 内 %v(%v) 的临时会话消息: %v (%v)", temp.GroupCode, m.Sender.DisplayName(), m.Sender.Uin, cqm, id)
+	} else {
+		log.Infof("收到好友 %v(%v) 的消息: %v (%v)", m.Sender.DisplayName(), m.Sender.Uin, cqm, id)
+	}
 	if m.Sender.Uin == bot.Client.Uin {
 		typ = "message_sent/private/friend"
 	}
@@ -286,6 +297,10 @@ func (bot *CQBot) handlePrivateMessage(m *message.PrivateMessage, caughtUp bool)
 			"sex":      "unknown",
 			"age":      0,
 		},
+	}
+	if temp != nil {
+		fm["temp_source"] = temp.Source
+		fm["sender"].(global.MSG)["group_id"] = temp.GroupCode
 	}
 	if m.Sender.Uin != bot.Client.Uin { // own ones may not come from the server
 		bot.received(m.Time)
@@ -343,40 +358,34 @@ func (bot *CQBot) handleGroupMessage(c *client.QQClient, m *message.GroupMessage
 	bot.dispatch(gm)
 }
 
+// One that waited during a restart can come again, and before the group list is
+// loaded, so it is checked against the store and held like a friend's.
 func (bot *CQBot) tempMessageEvent(_ *client.QQClient, e *client.TempMessageEvent) {
-	m := e.Message
-	bot.checkMedia(m.Elements, m.Sender.Uin)
-	source := message.Source{
-		SourceType: message.SourcePrivate,
-		PrimaryID:  e.Session.Sender,
-	}
-	cqm := toStringMessage(m.Elements, source)
+	m := tempAsPrivate(e.Message, bot.Client.Uin)
 	if base.AllowTempSession {
 		bot.tempSessionCache.Store(m.Sender.Uin, e.Session)
+		if e.Session.Source == client.GroupSource {
+			bot.storeTempGroup(m.Sender.Uin, e.Session.GroupCode)
+		}
 	}
-
-	id := m.Id
-	// todo(Mrs4s)
-	// if bot.db != nil { // nolint
-	// 		id = bot.InsertTempMessage(m.Sender.Uin, m)
-	// }
-	log.Infof("收到来自群 %v(%v) 内 %v(%v) 的临时会话消息: %v", m.GroupName, m.GroupCode, m.Sender.DisplayName(), m.Sender.Uin, cqm)
-	tm := global.MSG{
-		"temp_source": e.Session.Source,
-		"message_id":  id,
-		"user_id":     m.Sender.Uin,
-		"message":     ToFormattedMessage(m.Elements, source),
-		"raw_message": cqm,
-		"font":        0,
-		"sender": global.MSG{
-			"user_id":  m.Sender.Uin,
-			"group_id": m.GroupCode,
-			"nickname": m.Sender.Nickname,
-			"sex":      "unknown",
-			"age":      0,
-		},
+	key := &client.OfflinePrivateMessage{Sender: m.Sender.Uin, Target: m.Target, Id: m.Id, InternalId: m.InternalId, Time: m.Time}
+	if row := storedPrivateMessage(key); row != nil && (row.Attribute.Timestamp == int64(m.Time) ||
+		m.InternalId != 0 && row.Attribute.InternalID == m.InternalId) {
+		return
 	}
-	bot.dispatchEvent("message/private/group", tm)
+	report := func(caughtUp bool) func() {
+		return func() {
+			if g := bot.Client.FindGroup(e.Session.GroupCode); g != nil {
+				if mem := g.FindMember(m.Sender.Uin); mem != nil {
+					m.Sender.Nickname, m.Sender.CardName = mem.Nickname, mem.CardName
+				}
+			}
+			bot.handlePrivateMessage(m, caughtUp, e.Session)
+		}
+	}
+	if !bot.held.hold(m.Time, m.Id, func() bool { return bot.unlessTooOld(key, report(true)) }) {
+		report(false)()
+	}
 }
 
 func (bot *CQBot) guildChannelMessageEvent(c *client.QQClient, m *message.GuildChannelMessage) {
