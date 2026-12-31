@@ -32,3 +32,9 @@ func (bot *CQBot) PushGroup(m *message.GroupMessage)     { bot.groupMessageEvent
 func (bot *CQBot) HandOver(m *client.OfflinePrivateMessage) {
 	bot.offlinePrivateMessageEvent(bot.Client, m)
 }
+
+// PushTemp acts as the QQ server with a temporary session message.
+func (bot *CQBot) PushTemp(e *client.TempMessageEvent) { bot.tempMessageEvent(bot.Client, e) }
+
+// TempGroup returns the group a user who is not a friend is answered through.
+func (bot *CQBot) TempGroup(user int64) int64 { return bot.tempGroup(user) }
