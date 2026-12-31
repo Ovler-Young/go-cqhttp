@@ -23,7 +23,7 @@ func TestTemporarySession(t *testing.T) {
 	stop := time.Now().Unix() - 100
 
 	groups := func(bot *coolq.CQBot) {
-		member := []*client.GroupMemberInfo{{Uin: stranger, Nickname: "stranger"}}
+		member := []*client.GroupMemberInfo{{Uin: stranger, Nickname: "stranger"}, {Uin: stranger + 1}, {Uin: stranger + 2}}
 		bot.Client.GroupList = []*client.GroupInfo{{Code: 5, Members: member}, {Code: 6, Members: member}}
 	}
 	received := func(id int32, sent int64) *client.TempMessageEvent {
@@ -58,7 +58,14 @@ func TestTemporarySession(t *testing.T) {
 	bot.Start() // before there are groups, so that no history of theirs is asked for
 	groups(bot)
 	require.EqualValues(t, 6, bot.TempGroup(stranger), "the group of the session, not the first in common")
-	require.EqualValues(t, 0, bot.TempGroup(stranger+1))
+	require.EqualValues(t, 0, bot.TempGroup(stranger+1), "no session, though there are groups in common")
+	require.EqualValues(t, -1, bot.SendPrivateMessage(stranger+1, 0, &message.SendingMessage{
+		Elements: []message.IMessageElement{message.NewText("yes")},
+	}))
+	unknown := received(4, time.Now().Unix()) // a session whose group is not known
+	unknown.Message.Sender.Uin, unknown.Session.Sender, unknown.Session.GroupCode = stranger+2, stranger+2, 0
+	bot.PushTemp(unknown)
+	require.EqualValues(t, 5, bot.TempGroup(stranger+2))
 
 	send := func() int32 {
 		return bot.SendPrivateMessage(stranger, 0, &message.SendingMessage{Elements: []message.IMessageElement{message.NewText("yes")}})
