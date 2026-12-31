@@ -67,6 +67,21 @@ func TestTemporarySession(t *testing.T) {
 	id := send()
 	require.NotEqualValues(t, -1, id)
 	require.Equal(t, "private", bot.CQGetMessage(id)["data"].(global.MSG)["message_type"])
+	sent, err := db.GetPrivateMessageByGlobalID(id)
+	require.NoError(t, err)
 	answerRequests(t, bot.Client, []byte{0x08, 0x10}) // result 16
 	require.EqualValues(t, -1, send())
+
+	// the next login has the server's copy of it, and one sent from another device
+	bot = start()
+	own := func(seq, random int32, at int64) *message.PrivateMessage {
+		m := catchupMessage(catchupSelf, seq, random, at)
+		m.Target = stranger
+		return m
+	}
+	now := time.Now().Unix()
+	bot.HandOver(handedOver(own(sent.Attribute.MessageSeq, sent.Attribute.InternalID, now+3)))
+	bot.HandOver(handedOver(own(3, 33, now)))
+	run(bot)
+	expect(fmt.Sprint("message_sent text33 ", "now"))
 }
